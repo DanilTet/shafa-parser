@@ -1,8 +1,5 @@
-import os
 import time
 import re
-from selenium import webdriver
-from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -10,19 +7,12 @@ from selenium.webdriver.common.keys import Keys
 
 from src.models import Product
 from src.config import (
-    CHROME_PROFILE_PATH,
     CONFIRM_FINAL_URL_TIMEOUT,
     CONFIRM_NO_ADS_TIMEOUT,
     CONFIRM_PRODUCT_PAGE_TIMEOUT,
     CONFIRM_TRANSITION_TIMEOUT,
-    HIDDEN_WINDOW_HEIGHT,
-    HIDDEN_WINDOW_WIDTH,
-    HIDDEN_WINDOW_X,
-    HIDDEN_WINDOW_Y,
     PAUSE_BETWEEN_PHOTOS,
     PHOTO_UPLOAD_TIMEOUT,
-    SELECTOR_AUTH_FORM_OR_PROFILE_XPATH,
-    SELECTOR_AUTH_LOGIN_BUTTON_XPATH,
     SELECTOR_BRAND_INPUT_XPATH,
     SELECTOR_CATEGORY_LIST_XPATH,
     SELECTOR_CATEGORY_MODAL_BUTTONS_XPATH,
@@ -50,184 +40,81 @@ from src.dictionaries import (
     SIZE_TABS_KIDS_HEIGHT,
     SIZE_TABS_RANGE,
 )
+from src.browser.manager import BrowserManager, check_chrome_profile_lock
+from src.browser.dom_helpers import (
+    close_escape_popup,
+    close_modal_by_xpath,
+    escape_xpath_literal,
+    safe_react_input,
+    select_react_combobox_option,
+)
 from src.utils.logger import logger
-from src.utils.display_utils import get_secondary_monitor
 from src.publisher.category_matcher import (
     detect_gender_profile,
     score_category_candidate,
     get_category_synonyms,
 )
 
-def check_chrome_profile_lock(profile_path: str):
-    """
-    Проверяет, не занят ли профиль Chrome другим активным процессом
-    (через SingletonLock или заблокированный файл lockfile в Windows).
-    """
-    if not profile_path:
-        return
-    if not os.path.exists(profile_path):
-        return
-
-    singleton_lock_path = os.path.join(profile_path, "SingletonLock")
-    if os.path.lexists(singleton_lock_path):
-        raise RuntimeError(
-            "Профиль браузера бота уже занят (обнаружен SingletonLock). "
-            "Закройте ранее открытое окно браузера бота и повторите попытку."
-        )
-
-    win_lockfile_path = os.path.join(profile_path, "lockfile")
-    if os.path.exists(win_lockfile_path):
-        try:
-            os.remove(win_lockfile_path)
-        except PermissionError as err:
-            raise RuntimeError(
-                "Профиль браузера бота уже используется другим запущенным окном Chrome. "
-                "Закройте открытое окно браузера бота и повторите попытку."
-            ) from err
-
 
 class ShafaPoster:
-    def __init__(self, use_secondary_monitor: bool = True, hidden_mode: bool = False):
-        self.driver = None
+    def __init__(
+        self,
+        use_secondary_monitor: bool = True,
+        hidden_mode: bool = False,
+        browser_manager: BrowserManager = None,
+    ):
         self.hidden_mode = hidden_mode
         self.use_secondary_monitor = use_secondary_monitor
-        logger.info("Запуск браузера для публикации...")
+        self._owns_browser = False
 
-        check_chrome_profile_lock(CHROME_PROFILE_PATH)
-
-        options = Options()
-        options.add_argument(f"--user-data-dir={CHROME_PROFILE_PATH}")
-        options.add_argument("--disable-blink-features=AutomationControlled")
-        options.add_experimental_option("excludeSwitches", ["enable-logging"])
-        
-        target_monitor = None
-        if hidden_mode:
-            logger.info("🫥 Скрытый режим: браузер запущен в фоне (без отображения на экране).")
-            options.add_argument(f"--window-position={HIDDEN_WINDOW_X},{HIDDEN_WINDOW_Y}")
-            options.add_argument(f"--window-size={HIDDEN_WINDOW_WIDTH},{HIDDEN_WINDOW_HEIGHT}")
-        elif use_secondary_monitor:
-            target_monitor = get_secondary_monitor()
-            if target_monitor:
-                logger.info(f"🖥️ Обнаружен второй монитор (x={target_monitor['x']}, y={target_monitor['y']}). Открываем браузер на дополнительном экране!")
-                options.add_argument(f"--window-position={target_monitor['x']},{target_monitor['y']}")
-                options.add_argument(f"--window-size={target_monitor['width']},{target_monitor['height']}")
-                options.add_argument("--start-maximized")
-            else:
-                options.add_argument("--start-maximized")
+        if browser_manager is not None:
+            self.browser = browser_manager
+            if self.browser.driver is None:
+                self.browser.start()
         else:
-            options.add_argument("--start-maximized")
-        
-        try:
-            self.driver = webdriver.Chrome(options=options)
-        except Exception as e:
-            self.close()
-            error_text = str(e)
-            if (
-                "DevToolsActivePort" in error_text
-                or "user data directory is already in use" in error_text
-                or "profile appears to be in use" in error_text
-                or "SingletonLock" in error_text
-            ):
-                user_msg = (
-                    "Не удалось запустить браузер: профиль Chrome бота занят другим окном. "
-                    "Закройте ранее открытое окно браузера бота и повторите попытку."
-                )
-                logger.error(user_msg)
-                raise RuntimeError(user_msg) from e
-            raise
+            logger.info("Запуск браузера для публикации...")
+            self.browser = BrowserManager(
+                use_secondary_monitor=use_secondary_monitor,
+                hidden_mode=hidden_mode,
+            )
+            self._owns_browser = True
 
-        if hidden_mode:
-            try:
-                self.driver.set_window_position(HIDDEN_WINDOW_X, HIDDEN_WINDOW_Y)
-            except Exception:
-                pass
-        elif target_monitor:
-            try:
-                self.driver.set_window_position(target_monitor['x'], target_monitor['y'])
-                self.driver.maximize_window()
-            except Exception:
-                pass
+        self.driver = self.browser.driver
+        if self.browser.wait is not None:
+            self.wait = self.browser.wait
         else:
-            self.driver.maximize_window()
-
-        self.wait = WebDriverWait(self.driver, SELENIUM_WAIT_TIMEOUT)
-        self._initial_tab_consumed = False
+            self.wait = WebDriverWait(self.driver, SELENIUM_WAIT_TIMEOUT)
+        self._initial_tab_consumed = self.browser._initial_tab_consumed
 
     def reveal_window(self, use_secondary_monitor: bool = True):
         """Мгновенно перемещает и разворачивает скрытый браузер на целевой монитор."""
-        logger.info("🪄 Раскрытие окна браузера на экране для проверки объявлений...")
-        try:
-            target_monitor = None
-            if use_secondary_monitor:
-                target_monitor = get_secondary_monitor()
-
-            if target_monitor:
-                self.driver.set_window_position(target_monitor['x'], target_monitor['y'])
-            else:
-                self.driver.set_window_position(0, 0)
-                
-            self.driver.maximize_window()
-            
-            try:
-                import winsound
-                winsound.MessageBeep(winsound.MB_ICONASTERISK)
-            except Exception:
-                pass
-                
-            logger.info("✅ Браузер успешно отображен на экране!")
-        except Exception as e:
-            logger.error(f"Не удалось развернуть окно браузера: {e}")
+        browser = getattr(self, "browser", None)
+        if browser is not None:
+            browser.reveal_window(use_secondary_monitor=use_secondary_monitor)
 
     def is_authorized(self) -> bool:
         """Проверяет, авторизован ли пользователь на Shafa.ua."""
-        try:
-            logger.info("Проверка статуса авторизации на Shafa.ua...")
-            self.driver.get(SHAFA_NEW_ITEM_URL)
-            time.sleep(2)
-            current_url = self.driver.current_url.lower()
-
-            # Если произошел редирект на страницу входа
-            if "login" in current_url or "signup" in current_url or "auth" in current_url:
-                logger.warning("Сессия отсутствует или истекла (редирект на страницу входа).")
-                return False
-
-            # Проверяем, есть ли на странице элементы формы создания объявления или профиля
-            form_elements = self.driver.find_elements(
-                By.XPATH,
-                SELECTOR_AUTH_FORM_OR_PROFILE_XPATH
-            )
-            if form_elements:
-                logger.info("✅ Авторизация подтверждена!")
-                return True
-
-            # Дополнительная проверка на наличие кнопки входа
-            login_buttons = self.driver.find_elements(
-                By.XPATH,
-                SELECTOR_AUTH_LOGIN_BUTTON_XPATH
-            )
-            if login_buttons:
-                logger.warning("Найдена кнопка входа: пользователь не авторизован.")
-                return False
-
-            if "/new" in current_url:
-                logger.info("✅ Авторизация подтверждена!")
-                return True
-
-            return False
-        except Exception as e:
-            logger.error(f"Ошибка при проверке авторизации: {e}")
-            return False
+        browser = getattr(self, "browser", None)
+        if browser is not None:
+            return browser.is_authorized()
+        return False
 
     def publish(self, product: Product, image_paths: list, deactivate_original: bool = False, auto_publish: bool = False):
-        if not self._initial_tab_consumed:
-            logger.info("Использование текущей вкладки для создания объявления...")
-            if "/new" not in self.driver.current_url.lower():
-                self.driver.get(SHAFA_NEW_ITEM_URL)
-            self._initial_tab_consumed = True
+        browser = getattr(self, "browser", None)
+        if browser is not None:
+            browser._initial_tab_consumed = getattr(self, "_initial_tab_consumed", False)
+            browser.prepare_work_tab(SHAFA_NEW_ITEM_URL)
+            self._initial_tab_consumed = browser._initial_tab_consumed
         else:
-            logger.info("Открытие новой вкладки для создания следующего объявления...")
-            self.driver.execute_script(f"window.open('{SHAFA_NEW_ITEM_URL}', '_blank');")
-            self.driver.switch_to.window(self.driver.window_handles[-1])
+            if not self._initial_tab_consumed:
+                logger.info("Использование текущей вкладки для создания объявления...")
+                if "/new" not in self.driver.current_url.lower():
+                    self.driver.get(SHAFA_NEW_ITEM_URL)
+                self._initial_tab_consumed = True
+            else:
+                logger.info("Открытие новой вкладки для создания следующего объявления...")
+                self.driver.execute_script(f"window.open('{SHAFA_NEW_ITEM_URL}', '_blank');")
+                self.driver.switch_to.window(self.driver.window_handles[-1])
 
         self._upload_photos(image_paths)
         
@@ -269,6 +156,10 @@ class ShafaPoster:
                         "⚠️ Публикация нового товара не подтверждена (URL не получен). "
                         "Деактивация оригинала отменена."
                     )
+
+            # Закрываем отработанные вкладки в режиме автопубликации, чтобы они не копились в памяти
+            if browser is not None:
+                browser.cleanup_extra_tabs(keep_current=True)
         else:
             logger.info("Автопубликация отключена. Товар готов к ручной проверке.")
             if deactivate_original:
@@ -281,40 +172,11 @@ class ShafaPoster:
 
     def _safe_input(self, element, text):
         """Универсальный и надежный ввод текста напрямую в React-компонент без использования буфера обмена ОС."""
-        try:
-            js_script = """
-            const el = arguments[0];
-            const val = arguments[1];
-            el.scrollIntoView({block: 'center'});
-            
-            const isTextarea = el.tagName.toLowerCase() === 'textarea';
-            const proto = isTextarea ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-            const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-            
-            nativeSetter.call(el, val);
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-            """
-            self.driver.execute_script(js_script, element, str(text))
-            time.sleep(0.3)
-        except Exception:
-            try:
-                element.clear()
-                element.send_keys(str(text))
-            except Exception:
-                pass
+        safe_react_input(self.driver, element, text)
 
     def _close_popup(self):
         """Жесткое закрытие ИИ-всплывашки Шафы."""
-        logger.info("Ожидание и закрытие всплывающего окна ИИ...")
-        time.sleep(2) 
-        try:
-            body = self.driver.find_element(By.TAG_NAME, "body")
-            body.send_keys(Keys.ESCAPE)
-            time.sleep(0.5)
-            body.send_keys(Keys.ESCAPE)
-        except:
-            pass
+        close_escape_popup(self.driver)
 
     def _wait_for_photos_uploaded(self, expected_count: int, timeout: int = PHOTO_UPLOAD_TIMEOUT):
         """Динамически ожидает полной загрузки и рендера всех фото сервером Шафы."""
@@ -386,20 +248,7 @@ class ShafaPoster:
 
     def _close_category_modal_if_open(self):
         """Закрывает всплывающее модальное окно выбора категории, если оно открыто."""
-        try:
-            modals = self.driver.find_elements(
-                By.XPATH,
-                SELECTOR_CATEGORY_MODAL_XPATH
-            )
-            for m in modals:
-                if m.is_displayed():
-                    logger.info("Закрытие активного модального окна категорий через Escape...")
-                    body = self.driver.find_element(By.TAG_NAME, "body")
-                    body.send_keys(Keys.ESCAPE)
-                    time.sleep(0.5)
-                    break
-        except Exception:
-            pass
+        close_modal_by_xpath(self.driver, SELECTOR_CATEGORY_MODAL_XPATH)
 
     def _fill_category(self, product: Product):
         target_categories = product.characteristics.get('категорії:', [])
@@ -545,7 +394,8 @@ class ShafaPoster:
 
         try:
             for cond_candidate in condition_synonyms:
-                xpath = f"//button[normalize-space(text())='{cond_candidate}']"
+                escaped_cond = escape_xpath_literal(cond_candidate)
+                xpath = f"//button[normalize-space(text())={escaped_cond}]"
                 condition_btns = self.driver.find_elements(By.XPATH, xpath)
                 for btn in condition_btns:
                     if btn.is_displayed():
@@ -555,7 +405,8 @@ class ShafaPoster:
                         logger.info(f"Состояние '{cond_candidate}' успешно выбрано.")
                         return
 
-            xpath = f"//button[normalize-space(text())='{product.condition}']"
+            escaped_default_cond = escape_xpath_literal(product.condition)
+            xpath = f"//button[normalize-space(text())={escaped_default_cond}]"
             condition_btn = self.wait.until(EC.visibility_of_element_located((By.XPATH, xpath)))
             self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", condition_btn)
             condition_btn.click()
@@ -570,22 +421,18 @@ class ShafaPoster:
         try:
             brand_xpath = SELECTOR_BRAND_INPUT_XPATH
             brand_input = self.wait.until(EC.visibility_of_element_located((By.XPATH, brand_xpath)))
-            self._safe_input(brand_input, product.brand)
-            time.sleep(0.8)
-
-            dropdown = self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, SELECTOR_DROPDOWN_MENU_CSS)))
-            options = dropdown.find_elements(By.XPATH, ".//div")
-            for option in options:
-                try:
-                    text = option.text.strip()
-                    if text.lower() == product.brand.lower():
-                        self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", option)
-                        time.sleep(0.2)
-                        option.click()
-                        logger.info(f"Бренд '{product.brand}' успешно выбран.")
-                        break
-                except Exception:
-                    pass
+            selected = select_react_combobox_option(
+                self.driver,
+                brand_input,
+                product.brand,
+                wait=self.wait,
+                use_safe_input=True,
+                fallback_enter=False,
+                dropdown_css=SELECTOR_DROPDOWN_MENU_CSS,
+                type_pause=0.8,
+            )
+            if selected:
+                logger.info(f"Бренд '{product.brand}' успешно выбран.")
         except Exception as e:
             logger.error(f"Ошибка при выборе бренда: {e}")
 
@@ -655,7 +502,8 @@ class ShafaPoster:
         visible_tab_elements = []
         for tab_name in all_possible_tabs:
             try:
-                btns = self.driver.find_elements(By.XPATH, f"//button[contains(., '{tab_name}')]")
+                escaped_tab = escape_xpath_literal(tab_name)
+                btns = self.driver.find_elements(By.XPATH, f"//button[contains(., {escaped_tab})]")
                 for b in btns:
                     if b.is_displayed():
                         visible_tab_elements.append((tab_name, b))
@@ -672,7 +520,8 @@ class ShafaPoster:
                     size_selected = False
                     for candidate in candidate_group:
                         try:
-                            xpath = f"//button[.//p[normalize-space(text())='{candidate}'] or normalize-space(text())='{candidate}']"
+                            escaped_cand = escape_xpath_literal(candidate)
+                            xpath = f"//button[.//p[normalize-space(text())={escaped_cand}] or normalize-space(text())={escaped_cand}]"
                             btns = self.driver.find_elements(By.XPATH, xpath)
                             for btn in btns:
                                 if btn.is_displayed():
@@ -707,7 +556,8 @@ class ShafaPoster:
             # Ищем вкладку, в которой поместится МАКСИМАЛЬНОЕ количество запрошенных размеров
             for tab_name in tabs_to_check:
                 try:
-                    tab_btns = self.driver.find_elements(By.XPATH, f"//button[contains(., '{tab_name}')]")
+                    escaped_tab = escape_xpath_literal(tab_name)
+                    tab_btns = self.driver.find_elements(By.XPATH, f"//button[contains(., {escaped_tab})]")
                     found_tab_el = None
                     for tb in tab_btns:
                         if tb.is_displayed():
@@ -727,7 +577,8 @@ class ShafaPoster:
                     for candidate_group in parsed_size_candidates:
                         btn_found_for_group = None
                         for candidate in candidate_group:
-                            xpath = f"//button[.//p[normalize-space(text())='{candidate}'] or normalize-space(text())='{candidate}']"
+                            escaped_cand = escape_xpath_literal(candidate)
+                            xpath = f"//button[.//p[normalize-space(text())={escaped_cand}] or normalize-space(text())={escaped_cand}]"
                             btns = self.driver.find_elements(By.XPATH, xpath)
                             for btn in btns:
                                 if btn.is_displayed():
@@ -774,13 +625,14 @@ class ShafaPoster:
         for color in colors:
             logger.info(f"Поиск цвета: {color}...")
             try:
-                color_xpath = f"//button[.//span[normalize-space(text())='{color}']]"
+                escaped_color = escape_xpath_literal(color)
+                color_xpath = f"//button[.//span[normalize-space(text())={escaped_color}]]"
                 color_btn = self.driver.find_element(By.XPATH, color_xpath)
                 self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", color_btn)
                 time.sleep(0.3)
                 self.driver.execute_script("arguments[0].click();", color_btn)
                 logger.info(f"Цвет '{color}' успешно выбран.")
-            except Exception as e:
+            except Exception:
                 logger.warning(f"Не удалось найти цвет '{color}'.")
 
     def _fill_additional_characteristics(self, product: Product):
@@ -856,34 +708,25 @@ class ShafaPoster:
                             logger.warning(f"Ошибка при фильтрации тегов ИИ: {e}")
 
                         # 2.2 Ввод новых тегов
-                        # Цикл по ВСЕМ материалам из списка JSON
                         for val in values_to_select:
                             if val.lower() in existing_valid_tags or val.lower() in parent_div.text.lower():
                                 logger.info(f"✅ ИИ Шафы уже вписал [{clean_key}]: {val}. Пропускаем.")
                                 success = True
                                 continue
-                                
-                            try:
-                                combo_input.click()
-                            except:
-                                self.driver.execute_script("arguments[0].click();", combo_input)
-                            
-                            combo_input.send_keys(val)
-                            time.sleep(1)
-                            
-                            try:
-                                dropdown = self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, SELECTOR_DROPDOWN_MENU_CSS)))
-                                for option in dropdown.find_elements(By.XPATH, ".//div"):
-                                    if option.text.strip().lower() == val.lower():
-                                        self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", option)
-                                        option.click()
-                                        logger.info(f"🔘 Бот вписал [{clean_key}]: {val}")
-                                        success = True
-                                        break
-                            except Exception:
-                                logger.warning(f"Dropdown для '{val}' не появился. Пробуем Enter.")
-                                combo_input.send_keys(Keys.ENTER)
-                                
+
+                            selected = select_react_combobox_option(
+                                self.driver,
+                                combo_input,
+                                val,
+                                wait=self.wait,
+                                use_safe_input=False,
+                                fallback_enter=True,
+                                dropdown_css=SELECTOR_DROPDOWN_MENU_CSS,
+                                type_pause=1.0,
+                            )
+                            if selected:
+                                logger.info(f"🔘 Бот вписал [{clean_key}]: {val}")
+                                success = True
                             time.sleep(0.5)
 
                     if success:
@@ -1054,49 +897,47 @@ class ShafaPoster:
     def _fill_keywords(self, product: Product):
         logger.info("Генерация и заполнение ключевых слов...")
         keywords = []
-        first_word = product.title.split()[0] if product.title else ""
-        if first_word: keywords.append(first_word)
-        if product.brand: keywords.append(product.brand)
-        if first_word and product.brand: keywords.append(f"{first_word} {product.brand}")
-        keywords = list(dict.fromkeys(keywords))
+        first_word = ""
+        if product.title:
+            title_parts = product.title.split()
+            if title_parts:
+                first_word = title_parts[0]
+        if first_word:
+            keywords.append(first_word)
+        if product.brand:
+            keywords.append(product.brand)
+        if first_word and product.brand:
+            keywords.append(f"{first_word} {product.brand}")
 
-        if not keywords: return
+        unique_keywords = []
+        for kw in keywords:
+            if kw not in unique_keywords:
+                unique_keywords.append(kw)
+
+        if not unique_keywords:
+            return
 
         try:
-            # 🟢 ИДЕАЛЬНЫЙ XPATH: Ищем по тексту плейсхолдера, который лежит прямо рядом с input
             keyword_xpath = SELECTOR_KEYWORDS_INPUT_XPATH
-            
-            # Срабатывает моментально!
             keyword_input = self.wait.until(EC.presence_of_element_located((By.XPATH, keyword_xpath)))
 
             self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", keyword_input)
             time.sleep(0.5)
 
-            for key in keywords:
+            for key in unique_keywords:
                 logger.info(f"Ввод ключевого слова: {key}...")
-                try:
-                    keyword_input.click()
-                except:
-                    self.driver.execute_script("arguments[0].click();", keyword_input)
-                
-                keyword_input.send_keys(key)
-                time.sleep(1)
-
-                try:
-                    dropdown = self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, SELECTOR_DROPDOWN_MENU_CSS)))
-                    options = dropdown.find_elements(By.XPATH, ".//div")
-                    selected = False
-                    for option in options:
-                        if option.text.strip().lower() == key.lower():
-                            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", option)
-                            option.click()
-                            logger.info(f"✅ Выбрано ключевое слово: {option.text.strip()}")
-                            selected = True
-                            break
-                    if not selected:
-                        keyword_input.send_keys(Keys.ENTER)
-                except Exception:
-                    keyword_input.send_keys(Keys.ENTER)
+                selected = select_react_combobox_option(
+                    self.driver,
+                    keyword_input,
+                    key,
+                    wait=self.wait,
+                    use_safe_input=False,
+                    fallback_enter=True,
+                    dropdown_css=SELECTOR_DROPDOWN_MENU_CSS,
+                    type_pause=1.0,
+                )
+                if selected:
+                    logger.info(f"✅ Добавлено ключевое слово: {key}")
                 time.sleep(0.5)
         except Exception as e:
             logger.error(f"Ошибка при заполнении ключевых слов: {e}")
@@ -1106,10 +947,15 @@ class ShafaPoster:
             logger.warning("Нет ссылки на оригинальный товар. Пропуск деактивации.")
             return
 
+        browser = getattr(self, "browser", None)
         current_tab = self.driver.current_window_handle
         logger.info(f"Переход на старое объявление для деактивации: {original_url}")
-        self.driver.execute_script("window.open(arguments[0], '_blank');", original_url)
-        self.driver.switch_to.window(self.driver.window_handles[-1])
+
+        if browser is not None:
+            browser.open_new_tab(original_url)
+        else:
+            self.driver.execute_script("window.open(arguments[0], '_blank');", original_url)
+            self.driver.switch_to.window(self.driver.window_handles[-1])
         time.sleep(3)
 
         try:
@@ -1122,15 +968,23 @@ class ShafaPoster:
         except Exception as e:
             logger.error(f"Не удалось деактивировать товар: {e}")
         finally:
-            try:
-                self.driver.close()
-            except:
-                pass
-            self.driver.switch_to.window(current_tab)
-
+            if browser is not None:
+                browser.close_current_tab_and_switch(current_tab)
+            else:
+                try:
+                    self.driver.close()
+                except Exception:
+                    pass
+                self.driver.switch_to.window(current_tab)
 
     def close(self):
-        """Аккуратно закрывает только собственный экземпляр драйвера браузера."""
+        """Аккуратно закрывает собственный экземпляр драйвера браузера."""
+        browser = getattr(self, "browser", None)
+        if browser is not None:
+            browser.close()
+            self.driver = None
+            return
+
         if getattr(self, "driver", None) is not None:
             try:
                 self.driver.quit()

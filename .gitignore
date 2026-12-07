@@ -8,5 +8,6 @@ img/
 img_cropped/
 thing-info.txt
 thing-info.json
+REFACTORING_PLAN.md
 .DS_Store
 Thumbs.db

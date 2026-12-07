@@ -18,7 +18,7 @@ def _make_poster_with_mock_driver(url_sequence: list[str]):
     при последовательных вызовах.
     """
     # Патчим webdriver.Chrome чтобы не открывать браузер
-    with patch("src.publisher.poster.webdriver.Chrome") as mock_chrome_cls:
+    with patch("src.browser.manager.webdriver.Chrome") as mock_chrome_cls:
 
         mock_driver = MagicMock()
         mock_chrome_cls.return_value = mock_driver
@@ -110,7 +110,7 @@ def test_is_final_product_url(url, extracted_id, expected):
 # ─────────────────────────────────────────────────────────────
 def test_confirm_publish_returns_none_on_full_failure():
     """Если driver бросает исключение на каждом шаге — возвращаем None."""
-    with patch("src.publisher.poster.webdriver.Chrome"):
+    with patch("src.browser.manager.webdriver.Chrome"):
         from src.publisher.poster import ShafaPoster
         poster = ShafaPoster.__new__(ShafaPoster)
 
@@ -134,7 +134,7 @@ def test_confirm_publish_returns_none_on_full_failure():
 # ─────────────────────────────────────────────────────────────
 def test_confirm_publish_fallback_returns_non_new_url():
     """Если что-то пошло не так, но URL уже не /new — возвращаем fallback."""
-    with patch("src.publisher.poster.webdriver.Chrome"):
+    with patch("src.browser.manager.webdriver.Chrome"):
         from src.publisher.poster import ShafaPoster
         poster = ShafaPoster.__new__(ShafaPoster)
 

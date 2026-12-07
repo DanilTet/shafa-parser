@@ -17,6 +17,7 @@ from src.config import (
 from src.dictionaries import UI_PLACEHOLDER_TITLES
 from src.utils.file_utils import prepare_image_folder, save_product_to_txt, save_product_to_json
 from src.utils.image_utils import prepare_images_for_upload
+from src.browser.manager import BrowserManager
 from src.scraper.parser import ShafaParser
 from src.scraper.profile_scanner import ProfileScanner
 from src.sync.profile_store import ProfileStore
@@ -75,7 +76,7 @@ class ShafaApp(ctk.CTk):
         # Переменные управления
         self.is_running = False
         self.should_stop = False
-        self.active_poster = None
+        self.active_browser = None
         self.protocol("WM_DELETE_WINDOW", self.on_app_closing)
 
         # --- ВКЛАДКИ ПРИЛОЖЕНИЯ ---
@@ -111,27 +112,21 @@ class ShafaApp(ctk.CTk):
         handler.setFormatter(formatter)
         logger.addHandler(handler)
 
-    def _cleanup_closed_poster(self):
-        """Освобождает прошлый экземпляр драйвера, если его окно уже было закрыто пользователем."""
-        if self.active_poster is None:
+    def _cleanup_closed_browser(self):
+        """Освобождает прошлый экземпляр браузера, если его окно уже было закрыто пользователем."""
+        active_browser = self.__dict__.get("active_browser")
+        if active_browser is None:
             return
-        if getattr(self.active_poster, "driver", None) is None:
-            self.active_poster = None
-            return
-        try:
-            handles = self.active_poster.driver.window_handles
-            if not handles:
-                self.active_poster.close()
-                self.active_poster = None
-        except Exception:
-            self.active_poster.close()
-            self.active_poster = None
+        if not active_browser.is_alive():
+            active_browser.close()
+            self.active_browser = None
 
     def on_app_closing(self):
-        """Корректно закрывает собственный экземпляр драйвера при выходе из приложения."""
-        if self.active_poster is not None:
-            self.active_poster.close()
-            self.active_poster = None
+        """Корректно закрывает собственный экземпляр браузера при выходе из приложения."""
+        active_browser = self.__dict__.get("active_browser")
+        if active_browser is not None:
+            active_browser.close()
+            self.active_browser = None
         self.destroy()
 
     # =========================================================================
@@ -462,15 +457,15 @@ class ShafaApp(ctk.CTk):
         threading.Thread(target=self._run_sold_audit_thread, args=(choice, hidden_mode), daemon=True).start()
 
     def _run_sold_audit_thread(self, choice: str, hidden_mode: bool):
-        poster = None
+        browser = None
         prevent_sleep()
         try:
-            self._cleanup_closed_poster()
-            poster = ShafaPoster(use_secondary_monitor=False, hidden_mode=hidden_mode)
-            if not poster.is_authorized():
-                poster.reveal_window()
+            self._cleanup_closed_browser()
+            browser = BrowserManager(use_secondary_monitor=False, hidden_mode=hidden_mode)
+            if not browser.is_authorized():
+                browser.reveal_window(use_secondary_monitor=False)
                 user_agreed = self.request_login_dialog()
-                if not user_agreed or not poster.is_authorized():
+                if not user_agreed or not browser.is_authorized():
                     logger.error("Авторизация не подтверждена. Аудит отменен.")
                     self.after(0, lambda: self.audit_status_label.configure(text="❌ Ошибка: Требуется авторизация в Шафе."))
                     return
@@ -481,10 +476,10 @@ class ShafaApp(ctk.CTk):
 
             results = []
             if "ВСЕ" in choice:
-                results = self.sold_checker.audit_all_saved_profiles(poster.driver, progress_callback=on_progress)
+                results = self.sold_checker.audit_all_saved_profiles(browser.driver, progress_callback=on_progress)
             else:
                 username = ProfileScanner.extract_username(choice)
-                results = self.sold_checker.audit_donor_profile(username, poster.driver, progress_callback=on_progress)
+                results = self.sold_checker.audit_donor_profile(username, browser.driver, progress_callback=on_progress)
 
             logger.info(f"✨ Аудит завершен: найдено {len(results)} позиций.")
             self.after(0, lambda r=results: self.render_audit_results(r))
@@ -493,8 +488,8 @@ class ShafaApp(ctk.CTk):
             logger.error(f"Ошибка аудита проданных товаров: {e}", exc_info=True)
             self.after(0, lambda err=str(e): self.audit_status_label.configure(text=f"❌ Ошибка: {err}"))
         finally:
-            if poster:
-                poster.close()
+            if browser:
+                browser.close()
             allow_sleep()
             self.is_running = False
             self.after(0, lambda: self.audit_start_button.configure(state="normal"))
@@ -670,20 +665,20 @@ class ShafaApp(ctk.CTk):
         threading.Thread(target=self._run_profile_scan_thread, args=(raw_input,), daemon=True).start()
 
     def _run_profile_scan_thread(self, raw_input: str):
-        poster = None
+        browser = None
         prevent_sleep()
         try:
             username = ProfileScanner.extract_username(raw_input)
             logger.info(f"Запуск сканирования профиля '{username}'...")
-            
+
             use_secondary = self.secondary_monitor_var.get()
             hidden = self.sync_scan_hidden_var.get()
-            
-            self._cleanup_closed_poster()
-            poster = ShafaPoster(use_secondary_monitor=use_secondary, hidden_mode=hidden)
+
+            self._cleanup_closed_browser()
+            browser = BrowserManager(use_secondary_monitor=use_secondary, hidden_mode=hidden)
             scanned = self.profile_scanner.scan_profile_items(
                 username,
-                driver=poster.driver,
+                driver=browser.driver,
                 progress_callback=lambda count, step: self.after(0, lambda: self.sync_status_label.configure(
                     text=f"🔍 Сканирование '{username}': найдено {count} объявлений..."
                 ))
@@ -702,8 +697,8 @@ class ShafaApp(ctk.CTk):
             logger.error(f"Ошибка при сканировании профиля: {e}", exc_info=True)
             self.after(0, lambda: self.sync_status_label.configure(text=f"❌ Ошибка сканирования: {e}"))
         finally:
-            if poster:
-                poster.close()
+            if browser:
+                browser.close()
             allow_sleep()
             self.is_running = False
             self.after(0, lambda: self.sync_scan_button.configure(state="normal"))
@@ -726,18 +721,18 @@ class ShafaApp(ctk.CTk):
         threading.Thread(target=self._run_reconciliation_thread, args=(username,), daemon=True).start()
 
     def _run_reconciliation_thread(self, username: str):
-        poster = None
+        browser = None
         try:
-            self._cleanup_closed_poster()
-            poster = ShafaPoster(use_secondary_monitor=False, hidden_mode=True)
-            if not poster.is_authorized():
-                poster.reveal_window()
+            self._cleanup_closed_browser()
+            browser = BrowserManager(use_secondary_monitor=False, hidden_mode=True)
+            if not browser.is_authorized():
+                browser.reveal_window(use_secondary_monitor=False)
                 user_agreed = self.request_login_dialog()
-                if not user_agreed or not poster.is_authorized():
+                if not user_agreed or not browser.is_authorized():
                     logger.error("Авторизация не подтверждена. Сверка отменена.")
                     return
 
-            target_items = self.profile_scanner.scan_target_account_listings(poster.driver)
+            target_items = self.profile_scanner.scan_target_account_listings(browser.driver)
             matched = self.profile_store.reconcile_listings(username, target_items)
 
             logger.info(f"✨ Автосверка завершена! Автоматически помечено как опубликованные: {matched} шт.")
@@ -748,8 +743,8 @@ class ShafaApp(ctk.CTk):
         except Exception as e:
             logger.error(f"Ошибка при сверке аккаунтов: {e}", exc_info=True)
         finally:
-            if poster:
-                poster.close()
+            if browser:
+                browser.close()
             self.is_running = False
             self.after(0, lambda: self.reconcile_button.configure(state="normal"))
 
@@ -808,20 +803,26 @@ class ShafaApp(ctk.CTk):
         success = 0
         failed = 0
 
+        browser = None
         poster = None
         parser = None
         try:
-            self._cleanup_closed_poster()
-            poster = ShafaPoster(use_secondary_monitor=use_secondary_flag, hidden_mode=hidden_flag)
-            self.active_poster = poster
+            self._cleanup_closed_browser()
+            browser = BrowserManager(use_secondary_monitor=use_secondary_flag, hidden_mode=hidden_flag)
+            self.active_browser = browser
+            poster = ShafaPoster(
+                use_secondary_monitor=use_secondary_flag,
+                hidden_mode=hidden_flag,
+                browser_manager=browser,
+            )
             parser = ShafaParser()
 
             # Проверка логина
-            if not poster.is_authorized():
+            if not browser.is_authorized():
                 if hidden_flag:
-                    poster.reveal_window(use_secondary_monitor=use_secondary_flag)
+                    browser.reveal_window(use_secondary_monitor=use_secondary_flag)
                 user_agreed = self.request_login_dialog()
-                if not user_agreed or not poster.is_authorized():
+                if not user_agreed or not browser.is_authorized():
                     logger.error("Авторизация не подтверждена. Миграция остановлена.")
                     return
 
@@ -838,7 +839,7 @@ class ShafaApp(ctk.CTk):
                 ))
 
                 try:
-                    product_data = parser.parse_item(url, fallback_driver=poster.driver)
+                    product_data = parser.parse_item(url, fallback_driver=browser.driver)
                     processed_images = prepare_images_for_upload(product_data.downloaded_images, CROPPED_FOLDER)
                     new_url = poster.publish(
                         product_data,
@@ -895,8 +896,8 @@ class ShafaApp(ctk.CTk):
                 self.after(0, lambda u=username: self.update_profile_stats_display(u))
                 self.after(0, lambda val=progress_val: self.sync_progress_bar.set(val))
 
-            if poster and hidden_flag:
-                poster.reveal_window(use_secondary_monitor=use_secondary_flag)
+            if browser and hidden_flag:
+                browser.reveal_window(use_secondary_monitor=use_secondary_flag)
 
             logger.info(f"\n=== МИГРАЦИЯ ПРОФИЛЯ '{username}' ЗАВЕРШЕНА (Успешно: {success}, Ошибок: {failed}) ===")
             self.after(0, lambda: self.sync_status_label.configure(
@@ -1033,20 +1034,26 @@ class ShafaApp(ctk.CTk):
         failed = 0
         total_time = 0
         
+        browser = None
         poster = None
         parser = None
         try:
-            self._cleanup_closed_poster()
-            poster = ShafaPoster(use_secondary_monitor=use_secondary_flag, hidden_mode=hidden_flag)
-            self.active_poster = poster
+            self._cleanup_closed_browser()
+            browser = BrowserManager(use_secondary_monitor=use_secondary_flag, hidden_mode=hidden_flag)
+            self.active_browser = browser
+            poster = ShafaPoster(
+                use_secondary_monitor=use_secondary_flag,
+                hidden_mode=hidden_flag,
+                browser_manager=browser,
+            )
             parser = ShafaParser()
 
             # Проверка логина
-            if not poster.is_authorized():
+            if not browser.is_authorized():
                 if hidden_flag:
-                    poster.reveal_window(use_secondary_monitor=use_secondary_flag)
+                    browser.reveal_window(use_secondary_monitor=use_secondary_flag)
                 user_agreed = self.request_login_dialog()
-                if not user_agreed or not poster.is_authorized():
+                if not user_agreed or not browser.is_authorized():
                     logger.error("Авторизация не подтверждена. Конвейер остановлен.")
                     return
             
@@ -1060,7 +1067,7 @@ class ShafaApp(ctk.CTk):
                 
                 product_data = None
                 try:
-                    product_data = parser.parse_item(url, fallback_driver=poster.driver)
+                    product_data = parser.parse_item(url, fallback_driver=browser.driver)
                     save_product_to_txt(product_data, INFO_TXT_PATH)
                     save_product_to_json(product_data, INFO_JSON_PATH)
                 except Exception as e:
@@ -1095,8 +1102,8 @@ class ShafaApp(ctk.CTk):
 
             logger.info("\n=== КОНВЕЙЕР УСПЕШНО ЗАВЕРШЕН ===")
 
-            if poster and hidden_flag and not autopublish_flag:
-                poster.reveal_window(use_secondary_monitor=use_secondary_flag)
+            if browser and hidden_flag and not autopublish_flag:
+                browser.reveal_window(use_secondary_monitor=use_secondary_flag)
             
         except Exception as e:
             logger.error(f"Критическая ошибка конвейера: {e}", exc_info=True)

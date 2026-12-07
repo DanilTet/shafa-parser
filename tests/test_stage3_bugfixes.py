@@ -210,9 +210,9 @@ def test_check_chrome_profile_lock_raises_when_singleton_lock_exists(tmp_path):
 
 
 def test_poster_init_does_not_run_taskkill_on_profile_conflict(tmp_path, monkeypatch):
-    monkeypatch.setattr("src.publisher.poster.CHROME_PROFILE_PATH", str(tmp_path))
+    monkeypatch.setattr("src.browser.manager.CHROME_PROFILE_PATH", str(tmp_path))
 
-    with patch("src.publisher.poster.webdriver.Chrome", side_effect=Exception("DevToolsActivePort file doesn't exist")), \
+    with patch("src.browser.manager.webdriver.Chrome", side_effect=Exception("DevToolsActivePort file doesn't exist")), \
          patch("subprocess.run") as mock_subproc:
         with pytest.raises(RuntimeError) as exc_info:
             ShafaPoster(use_secondary_monitor=False, hidden_mode=True)
@@ -375,6 +375,10 @@ def test_migration_marks_item_failed_when_autopublish_returns_none_and_never_dea
         downloaded_images=["a.jpg"],
     )
 
+    mock_browser = MagicMock()
+    mock_browser.is_authorized.return_value = True
+    mock_browser.is_alive.return_value = True
+
     mock_poster = MagicMock()
     mock_poster.is_authorized.return_value = True
     mock_poster.publish.return_value = None  # Сбой подтверждения публикации
@@ -386,6 +390,7 @@ def test_migration_marks_item_failed_when_autopublish_returns_none_and_never_dea
          patch("main.allow_sleep"), \
          patch("main.prepare_image_folder"), \
          patch("main.prepare_images_for_upload", return_value=["cropped_a.jpg"]), \
+         patch("main.BrowserManager", return_value=mock_browser), \
          patch("main.ShafaPoster", return_value=mock_poster), \
          patch("main.ShafaParser", return_value=mock_parser):
         app._run_migration_thread(

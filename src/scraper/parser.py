@@ -1,14 +1,10 @@
-import os
 import re
 import json
 import time
-import requests
 
 from src.models import Product
 from src.config import (
     BROWSER_FALLBACK_WAIT_TIMEOUT,
-    HTTP_HEADERS,
-    HTTP_IMAGE_TIMEOUT,
     HTTP_PAGE_TIMEOUT,
     SAVE_FOLDER,
     SELECTOR_FALLBACK_BRAND_CSS,
@@ -21,66 +17,157 @@ from src.config import (
     SELECTOR_FALLBACK_PRICE_CSS,
     SELECTOR_FALLBACK_READ_MORE_XPATH,
 )
+from src.scraper.image_downloader import ImageDownloader, create_retry_session
 from src.utils.logger import logger
+
+
+def extract_apollo_state_from_html(html: str) -> dict:
+    """
+    Надёжно извлекает объект JSON window.__APOLLO_STATE__ из HTML-страницы
+    через json.JSONDecoder().raw_decode() без обрыва на символах '};' внутри описания товара.
+    """
+    if not html:
+        raise ValueError("Пустой HTML-код страницы")
+
+    marker_match = re.search(r"window\.__APOLLO_STATE__\s*=\s*", html)
+    if not marker_match:
+        raise ValueError("Не найден __APOLLO_STATE__ в HTML-коде")
+
+    brace_index = html.find("{", marker_match.end())
+    if brace_index == -1:
+        raise ValueError("Не найдено начало JSON-объекта __APOLLO_STATE__")
+
+    decoder = json.JSONDecoder()
+    try:
+        apollo_data, _ = decoder.raw_decode(html, brace_index)
+    except json.JSONDecodeError as err:
+        raise ValueError(f"Ошибка декодирования JSON __APOLLO_STATE__: {err}") from err
+
+    if not isinstance(apollo_data, dict):
+        raise ValueError("__APOLLO_STATE__ не является JSON-объектом (dict)")
+
+    return apollo_data
+
 
 class ShafaParser:
     """Быстрый парсер карточек товаров Shafa.ua.
-    
-    1. Основной режим: прямой HTTP-запрос + разбор JSON-состояния Apollo State (0.3-1 сек).
-    2. Резервный режим (Fallback): сбор во вкладке уже открытого браузера (fallback_driver).
+
+    1. Основной режим: прямой HTTP-запрос + разбор JSON-состояния Apollo State через raw_decode.
+    2. Резервный режим (Fallback): сбор во вкладке открытого браузера:
+       сначала чтение window.__APOLLO_STATE__ через execute_script, а при отсутствии — DOM-селекторы.
     """
-    def __init__(self):
-        self.session = requests.Session()
-        self.session.headers.update(HTTP_HEADERS)
+
+    def __init__(self, image_downloader: ImageDownloader = None, session=None):
+        if session is not None:
+            self.session = session
+            self._owns_session = False
+        else:
+            self.session = create_retry_session()
+            self._owns_session = True
+
+        if image_downloader is not None:
+            self.image_downloader = image_downloader
+            self._owns_downloader = False
+        else:
+            self.image_downloader = ImageDownloader(
+                base_folder=SAVE_FOLDER,
+                session=self.session,
+            )
+            self._owns_downloader = True
 
     def parse_item(self, url: str, fallback_driver=None) -> Product:
         logger.info(f"Сбор данных товара: {url}")
         try:
             return self._parse_via_http(url)
-        except Exception as e:
-            logger.warning(f"Прямой парсинг через HTTP не удался ({e}).")
-            if fallback_driver:
+        except Exception as err:
+            logger.warning(f"Прямой парсинг через HTTP не удался ({err}).")
+            if fallback_driver is not None:
                 logger.info("Запуск резервного сбора через вкладку браузера...")
                 return self._parse_via_browser(url, fallback_driver)
-            else:
-                raise
+            raise
 
     def _parse_via_http(self, url: str) -> Product:
         resp = self.session.get(url, timeout=HTTP_PAGE_TIMEOUT)
         if resp.status_code != 200:
-            raise Exception(f"HTTP-статус {resp.status_code}")
+            raise RuntimeError(f"HTTP-статус {resp.status_code}")
 
-        match = re.search(r'window\.__APOLLO_STATE__\s*=\s*({.*?});', resp.text, re.DOTALL)
-        if not match:
-            raise Exception("Не найден __APOLLO_STATE__ в HTML-коде")
+        apollo = extract_apollo_state_from_html(resp.text)
+        return self._build_product_from_apollo_state(apollo, url)
 
-        apollo = json.loads(match.group(1))
-        
-        # Находим объект ProductDetails
-        prod_key = next((k for k in apollo if k.startswith("ProductDetails:")), None)
+    def _build_product_from_apollo_state(self, apollo: dict, url: str) -> Product:
+        """Разбирает словарь состояния Apollo и скачивает фотографии товара."""
+        if not isinstance(apollo, dict):
+            raise ValueError("Передано некорректное состояние Apollo")
+
+        prod_key = None
+        for key in apollo:
+            if str(key).startswith("ProductDetails:"):
+                prod_key = key
+                break
+
         if not prod_key:
-            raise Exception("ProductDetails не найден в состоянии Apollo")
+            raise ValueError("ProductDetails не найден в состоянии Apollo")
 
         prod = apollo[prod_key]
+        if not isinstance(prod, dict):
+            raise ValueError("Объект ProductDetails имеет неверный формат")
+
+        raw_id = prod.get("id")
+        item_id = None
+        if raw_id is not None:
+            item_id = str(raw_id)
+        else:
+            key_parts = str(prod_key).split(":", 1)
+            if len(key_parts) == 2 and key_parts[1]:
+                item_id = key_parts[1]
+
         title = prod.get("name") or prod.get("title") or ""
         description = prod.get("description") or ""
-        price = str(prod.get("price") or "")
+        raw_price = prod.get("price")
+        if raw_price is not None:
+            price = str(raw_price)
+        else:
+            price = ""
 
         # 1. Бренд
-        brand_ref = prod.get("brand", {}).get("__ref") if isinstance(prod.get("brand"), dict) else None
-        brand = apollo.get(brand_ref, {}).get("name") if brand_ref else ""
+        brand = ""
+        brand_field = prod.get("brand")
+        if isinstance(brand_field, dict):
+            brand_ref = brand_field.get("__ref")
+            if brand_ref and isinstance(apollo.get(brand_ref), dict):
+                brand = apollo[brand_ref].get("name") or ""
+            elif brand_field.get("name"):
+                brand = brand_field.get("name") or ""
 
         # 2. Состояние
-        cond_ref = prod.get("condition", {}).get("__ref") if isinstance(prod.get("condition"), dict) else None
-        condition = apollo.get(cond_ref, {}).get("name") if cond_ref else ""
+        condition = ""
+        cond_field = prod.get("condition")
+        if isinstance(cond_field, dict):
+            cond_ref = cond_field.get("__ref")
+            if cond_ref and isinstance(apollo.get(cond_ref), dict):
+                condition = apollo[cond_ref].get("name") or ""
+            elif cond_field.get("name"):
+                condition = cond_field.get("name") or ""
 
         # 3. Фотографии
         photo_urls = []
-        for p in prod.get("photos", []):
-            p_ref = p.get("__ref")
-            if p_ref and p_ref in apollo:
-                p_obj = apollo[p_ref]
-                img_url = p_obj.get("originalUrl") or p_obj.get("url") or p_obj.get("thumbnailUrl")
+        raw_photos = prod.get("photos")
+        if isinstance(raw_photos, list):
+            for photo_entry in raw_photos:
+                if not isinstance(photo_entry, dict):
+                    continue
+                p_obj = None
+                p_ref = photo_entry.get("__ref")
+                if p_ref and isinstance(apollo.get(p_ref), dict):
+                    p_obj = apollo[p_ref]
+                else:
+                    p_obj = photo_entry
+
+                img_url = (
+                    p_obj.get("originalUrl")
+                    or p_obj.get("url")
+                    or p_obj.get("thumbnailUrl")
+                )
                 if img_url:
                     photo_urls.append(img_url)
 
@@ -89,28 +176,50 @@ class ShafaParser:
 
         # Категория
         categories_list = []
-        # 1. Проверяем category -> RootCatalog:X (содержит точное имя категории)
-        cat_ref = prod.get("category", {}).get("__ref") if isinstance(prod.get("category"), dict) else None
-        if cat_ref and cat_ref in apollo:
-            cat_obj = apollo[cat_ref]
+        cat_field = prod.get("category")
+        if isinstance(cat_field, dict):
+            cat_obj = None
+            cat_ref = cat_field.get("__ref")
+            if cat_ref and isinstance(apollo.get(cat_ref), dict):
+                cat_obj = apollo[cat_ref]
+            else:
+                cat_obj = cat_field
+
             if cat_obj.get("name"):
                 categories_list.append(cat_obj["name"])
-            for b in cat_obj.get("breadcrumbs", []):
-                b_ref = b.get("__ref")
-                if b_ref and b_ref in apollo and apollo[b_ref].get("name"):
-                    b_name = apollo[b_ref]["name"]
-                    if b_name not in categories_list:
+
+            raw_breadcrumbs = cat_obj.get("breadcrumbs")
+            if isinstance(raw_breadcrumbs, list):
+                for crumb in raw_breadcrumbs:
+                    if not isinstance(crumb, dict):
+                        continue
+                    crumb_obj = None
+                    b_ref = crumb.get("__ref")
+                    if b_ref and isinstance(apollo.get(b_ref), dict):
+                        crumb_obj = apollo[b_ref]
+                    else:
+                        crumb_obj = crumb
+
+                    b_name = crumb_obj.get("name")
+                    if b_name and b_name not in categories_list:
                         categories_list.append(b_name)
 
-        # 2. Если не нашли, проверяем catalog -> Catalog:X
         if not categories_list:
-            catalog_ref = prod.get("catalog", {}).get("__ref") if isinstance(prod.get("catalog"), dict) else None
-            if catalog_ref and catalog_ref in apollo:
-                cat_id = apollo[catalog_ref].get("id")
+            catalog_field = prod.get("catalog")
+            if isinstance(catalog_field, dict):
+                catalog_obj = None
+                catalog_ref = catalog_field.get("__ref")
+                if catalog_ref and isinstance(apollo.get(catalog_ref), dict):
+                    catalog_obj = apollo[catalog_ref]
+                else:
+                    catalog_obj = catalog_field
+
+                cat_id = catalog_obj.get("id")
                 if cat_id:
                     for root_prefix in (f"RootCatalog:{cat_id}", f"CatalogType:{cat_id}"):
-                        if root_prefix in apollo and apollo[root_prefix].get("name"):
-                            categories_list.append(apollo[root_prefix]["name"])
+                        root_obj = apollo.get(root_prefix)
+                        if isinstance(root_obj, dict) and root_obj.get("name"):
+                            categories_list.append(root_obj["name"])
                             break
 
         if categories_list:
@@ -118,10 +227,19 @@ class ShafaParser:
 
         # Размеры
         sizes = []
-        for s in prod.get("sizes", []):
-            s_ref = s.get("__ref")
-            if s_ref and s_ref in apollo:
-                s_name = apollo[s_ref].get("name")
+        raw_sizes = prod.get("sizes")
+        if isinstance(raw_sizes, list):
+            for size_entry in raw_sizes:
+                if not isinstance(size_entry, dict):
+                    continue
+                size_obj = None
+                s_ref = size_entry.get("__ref")
+                if s_ref and isinstance(apollo.get(s_ref), dict):
+                    size_obj = apollo[s_ref]
+                else:
+                    size_obj = size_entry
+
+                s_name = size_obj.get("name")
                 if s_name:
                     sizes.append(s_name)
         if sizes:
@@ -129,30 +247,56 @@ class ShafaParser:
 
         # Цвета
         colors = []
-        for c in prod.get("colors", []):
-            c_ref = c.get("__ref")
-            if c_ref and c_ref in apollo:
-                c_name = apollo[c_ref].get("name")
+        raw_colors = prod.get("colors")
+        if isinstance(raw_colors, list):
+            for color_entry in raw_colors:
+                if not isinstance(color_entry, dict):
+                    continue
+                color_obj = None
+                c_ref = color_entry.get("__ref")
+                if c_ref and isinstance(apollo.get(c_ref), dict):
+                    color_obj = apollo[c_ref]
+                else:
+                    color_obj = color_entry
+
+                c_name = color_obj.get("name")
                 if c_name:
                     colors.append(c_name)
         if colors:
             characteristics["колір:"] = colors
 
         # Дополнительные свойства (материал, фасон, крой, сезон и т.д.)
-        for char in prod.get("characteristics", []):
-            c_title = char.get("title", "").strip().lower().replace(" ", "_")
-            c_vals = []
-            for choice in char.get("choices", []):
-                ch_ref = choice.get("__ref")
-                if ch_ref and ch_ref in apollo:
-                    val_name = apollo[ch_ref].get("title") or apollo[ch_ref].get("name")
-                    if val_name:
-                        c_vals.append(val_name)
-            if c_title and c_vals:
-                characteristics[c_title] = c_vals
+        raw_chars = prod.get("characteristics")
+        if isinstance(raw_chars, list):
+            for char in raw_chars:
+                if not isinstance(char, dict):
+                    continue
+                c_title = (char.get("title") or "").strip().lower().replace(" ", "_")
+                c_vals = []
+                raw_choices = char.get("choices")
+                if isinstance(raw_choices, list):
+                    for choice in raw_choices:
+                        if not isinstance(choice, dict):
+                            continue
+                        choice_obj = None
+                        ch_ref = choice.get("__ref")
+                        if ch_ref and isinstance(apollo.get(ch_ref), dict):
+                            choice_obj = apollo[ch_ref]
+                        else:
+                            choice_obj = choice
 
-        # Скачивание фотографий
-        downloaded_images = self._download_images_by_urls(photo_urls)
+                        val_name = choice_obj.get("title") or choice_obj.get("name")
+                        if val_name:
+                            c_vals.append(val_name)
+                if c_title and c_vals:
+                    characteristics[c_title] = c_vals
+
+        # Скачивание фотографий в отдельную подпапку товара с проверкой Pillow
+        downloaded_images = self.image_downloader.download_product_images(
+            photo_urls,
+            item_url=url,
+            item_id=item_id,
+        )
 
         logger.info(f"Товар '{title}' успешно собран (фото: {len(downloaded_images)}).")
         return Product(
@@ -163,29 +307,18 @@ class ShafaParser:
             brand=brand,
             original_url=url,
             characteristics=characteristics,
-            downloaded_images=downloaded_images
+            downloaded_images=downloaded_images,
         )
 
-    def _download_images_by_urls(self, urls: list) -> list:
-        os.makedirs(SAVE_FOLDER, exist_ok=True)
-        local_paths = []
-        for i, photo_url in enumerate(urls, 1):
-            try:
-                r = self.session.get(photo_url, timeout=HTTP_IMAGE_TIMEOUT)
-                if r.status_code == 200:
-                    file_path = os.path.join(SAVE_FOLDER, f"photo_{i}.jpg")
-                    with open(file_path, "wb") as f:
-                        f.write(r.content)
-                    local_paths.append(file_path)
-            except Exception as e:
-                logger.error(f"Не удалось скачать фото #{i} ({photo_url}): {e}")
-        return local_paths
-
     def _parse_via_browser(self, url: str, driver) -> Product:
-        """Резервный метод сбора во временной вкладке уже открытого браузера."""
+        """
+        Резервный метод сбора во временной вкладке уже открытого браузера:
+        1) Сначала пробует прочитать window.__APOLLO_STATE__ через execute_script.
+        2) Если состояние недоступно или не содержит ProductDetails — использует DOM-селекторы из конфига.
+        """
         from selenium.webdriver.common.by import By
-        from selenium.webdriver.support.ui import WebDriverWait
         from selenium.webdriver.support import expected_conditions as EC
+        from selenium.webdriver.support.ui import WebDriverWait
 
         current_tab = driver.current_window_handle
         driver.execute_script("window.open(arguments[0], '_blank');", url)
@@ -193,108 +326,148 @@ class ShafaParser:
         wait = WebDriverWait(driver, BROWSER_FALLBACK_WAIT_TIMEOUT)
 
         try:
-            # Название
-            title_el = wait.until(EC.presence_of_element_located((By.TAG_NAME, "h1")))
-            title = title_el.text.strip()
-
-            # Описание
             try:
-                read_more = driver.find_element(By.XPATH, SELECTOR_FALLBACK_READ_MORE_XPATH)
-                driver.execute_script("arguments[0].click();", read_more)
-                time.sleep(0.3)
-            except:
-                pass
-            
-            try:
-                desc_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_DESC_CSS)
-                description = desc_el.text.strip()
-            except:
-                description = ""
-
-            # Цена
-            try:
-                price_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_PRICE_CSS)
-                price = price_el.text.strip().split()[0]
-            except:
-                price = ""
-
-            # Состояние
-            try:
-                cond_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_CONDITION_CSS)
-                condition = cond_el.text.strip()
-            except:
-                condition = ""
-
-            # Бренд
-            try:
-                brand_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_BRAND_CSS)
-                brand = brand_el.text.strip()
-            except:
-                brand = ""
-
-            # Характеристики
-            characteristics = {}
-            try:
-                blocks = driver.find_elements(By.XPATH, SELECTOR_FALLBACK_CHARS_XPATH)
-                for b in blocks:
-                    k = b.find_element(By.TAG_NAME, "p").text.strip().lower().replace(" ", "_")
-                    v = [li.text.strip() for li in b.find_elements(By.TAG_NAME, "li") if li.text.strip()]
-                    if v:
-                        characteristics[k] = v
-            except:
+                wait.until(EC.presence_of_element_located((By.TAG_NAME, "h1")))
+            except Exception:
                 pass
 
-            # Фото через галерею
-            downloaded_images = []
+            # Попытка 1: забрать структурированный window.__APOLLO_STATE__ напрямую из JS
             try:
-                main_photo = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, SELECTOR_FALLBACK_MAIN_PHOTO_CSS)))
-                main_photo.click()
-                time.sleep(0.5)
+                js_apollo = driver.execute_script("return window.__APOLLO_STATE__ || null;")
+                if isinstance(js_apollo, str) and js_apollo.strip():
+                    js_apollo = json.loads(js_apollo)
+                if isinstance(js_apollo, dict) and len(js_apollo) > 0:
+                    logger.info("Браузерный fallback: получен window.__APOLLO_STATE__ через execute_script.")
+                    return self._build_product_from_apollo_state(js_apollo, url)
+            except Exception as apollo_err:
+                logger.warning(
+                    f"Браузерный fallback через __APOLLO_STATE__ не сработал ({apollo_err}). "
+                    f"Переход к резервным DOM-селекторам..."
+                )
 
-                idx = 1
-                downloaded_urls = set()
-                while True:
-                    try:
-                        cur_photo = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, SELECTOR_FALLBACK_GALLERY_CURRENT_CSS)))
-                        src = cur_photo.get_attribute("src")
-                        if src and src not in downloaded_urls:
-                            r = self.session.get(src, timeout=HTTP_IMAGE_TIMEOUT)
-                            fp = os.path.join(SAVE_FOLDER, f"photo_{idx}.jpg")
-                            with open(fp, "wb") as f:
-                                f.write(r.content)
-                            downloaded_urls.add(src)
-                            downloaded_images.append(fp)
-                            idx += 1
-                        else:
-                            break
-                        next_btn = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_GALLERY_NEXT_CSS)
-                        next_btn.click()
-                        time.sleep(0.3)
-                    except:
-                        break
-            except:
-                pass
-
-            return Product(
-                title=title,
-                price=price,
-                description=description,
-                condition=condition,
-                brand=brand,
-                original_url=url,
-                characteristics=characteristics,
-                downloaded_images=downloaded_images
-            )
+            # Попытка 2: запасной сбор через DOM-селекторы из конфига
+            return self._parse_via_browser_dom_selectors(url, driver, wait)
         finally:
             try:
                 driver.close()
-            except:
+            except Exception:
                 pass
-            driver.switch_to.window(current_tab)
+            try:
+                driver.switch_to.window(current_tab)
+            except Exception:
+                pass
+
+    def _parse_via_browser_dom_selectors(self, url: str, driver, wait) -> Product:
+        """Запасной разбор карточки товара по DOM-селекторам."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support import expected_conditions as EC
+
+        title_el = wait.until(EC.presence_of_element_located((By.TAG_NAME, "h1")))
+        title = title_el.text.strip()
+
+        try:
+            read_more = driver.find_element(By.XPATH, SELECTOR_FALLBACK_READ_MORE_XPATH)
+            driver.execute_script("arguments[0].click();", read_more)
+            time.sleep(0.3)
+        except Exception:
+            pass
+
+        description = ""
+        try:
+            desc_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_DESC_CSS)
+            description = desc_el.text.strip()
+        except Exception:
+            description = ""
+
+        price = ""
+        try:
+            price_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_PRICE_CSS)
+            price_parts = price_el.text.strip().split()
+            if price_parts:
+                price = price_parts[0]
+        except Exception:
+            price = ""
+
+        condition = ""
+        try:
+            cond_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_CONDITION_CSS)
+            condition = cond_el.text.strip()
+        except Exception:
+            condition = ""
+
+        brand = ""
+        try:
+            brand_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_BRAND_CSS)
+            brand = brand_el.text.strip()
+        except Exception:
+            brand = ""
+
+        characteristics = {}
+        try:
+            blocks = driver.find_elements(By.XPATH, SELECTOR_FALLBACK_CHARS_XPATH)
+            for block in blocks:
+                key_text = block.find_element(By.TAG_NAME, "p").text.strip().lower().replace(" ", "_")
+                values = []
+                li_elements = block.find_elements(By.TAG_NAME, "li")
+                for li_el in li_elements:
+                    li_text = li_el.text.strip()
+                    if li_text:
+                        values.append(li_text)
+                if key_text and values:
+                    characteristics[key_text] = values
+        except Exception:
+            pass
+
+        gallery_urls = []
+        try:
+            main_photo = wait.until(
+                EC.element_to_be_clickable((By.CSS_SELECTOR, SELECTOR_FALLBACK_MAIN_PHOTO_CSS))
+            )
+            main_photo.click()
+            time.sleep(0.5)
+
+            seen_urls = set()
+            while True:
+                try:
+                    cur_photo = wait.until(
+                        EC.presence_of_element_located((By.CSS_SELECTOR, SELECTOR_FALLBACK_GALLERY_CURRENT_CSS))
+                    )
+                    src = cur_photo.get_attribute("src")
+                    if src and src not in seen_urls:
+                        seen_urls.add(src)
+                        gallery_urls.append(src)
+                    else:
+                        break
+                    next_btn = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_GALLERY_NEXT_CSS)
+                    next_btn.click()
+                    time.sleep(0.3)
+                except Exception:
+                    break
+        except Exception:
+            pass
+
+        downloaded_images = self.image_downloader.download_product_images(
+            gallery_urls,
+            item_url=url,
+        )
+
+        return Product(
+            title=title,
+            price=price,
+            description=description,
+            condition=condition,
+            brand=brand,
+            original_url=url,
+            characteristics=characteristics,
+            downloaded_images=downloaded_images,
+        )
 
     def close(self):
         """Закрытие ресурсов парсера."""
-        try:
-            self.session.close()
-        except:
-            pass
+        if self._owns_downloader and self.image_downloader is not None:
+            self.image_downloader.close()
+        if self._owns_session and self.session is not None:
+            try:
+                self.session.close()
+            except Exception:
+                pass
