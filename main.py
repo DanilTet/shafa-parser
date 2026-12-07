@@ -7,7 +7,14 @@ import tkinter as tk
 import tkinter.messagebox as messagebox
 import customtkinter as ctk
 
-from src.config import SAVE_FOLDER, CROPPED_FOLDER, INFO_TXT_PATH, INFO_JSON_PATH
+from src.config import (
+    CROPPED_FOLDER,
+    GUI_LOG_MAX_LINES,
+    INFO_JSON_PATH,
+    INFO_TXT_PATH,
+    SAVE_FOLDER,
+)
+from src.dictionaries import UI_PLACEHOLDER_TITLES
 from src.utils.file_utils import prepare_image_folder, save_product_to_txt, save_product_to_json
 from src.utils.image_utils import prepare_images_for_upload
 from src.scraper.parser import ShafaParser
@@ -17,9 +24,6 @@ from src.sync.sold_checker import SoldChecker
 from src.publisher.poster import ShafaPoster
 from src.utils.display_utils import prevent_sleep, allow_sleep
 from src.utils.logger import logger
-
-GUI_LOG_MAX_LINES = 500
-
 
 class TextboxHandler(logging.Handler):
     def __init__(self, textbox, max_lines: int = GUI_LOG_MAX_LINES):
@@ -504,7 +508,7 @@ class ShafaApp(ctk.CTk):
 
             # Формируем понятный и информативный заголовок вместо технического 'РЕЗЕРВ' или 'Заповнено на 96%'
             display_title = item.get("my_item_title") or item.get("donor_title") or f"Товар #{item.get('donor_item_id')}"
-            if display_title.strip().lower() in ("резерв", "продано", "бронь", "чернетка", "") or "заповнено" in display_title.lower() or "%" in display_title:
+            if display_title.strip().lower() in UI_PLACEHOLDER_TITLES or "заповнено" in display_title.lower() or "%" in display_title:
                 raw_slug = re.search(r'/\d+-([a-zA-Z0-9_-]+)', item.get("donor_url", "") or item.get("my_item_url", ""))
                 if raw_slug:
                     display_title = raw_slug.group(1).replace("-", " ").capitalize()

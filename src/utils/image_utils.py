@@ -2,6 +2,7 @@ import os
 import time
 import shutil
 from PIL import Image
+from src.config import IMAGE_CROP_BOTTOM_PX, IMAGE_JPEG_QUALITY
 from src.utils.logger import logger
 
 def prepare_images_for_upload(input_paths: list, output_folder: str) -> list:
@@ -49,10 +50,10 @@ def prepare_images_for_upload(input_paths: list, output_folder: str) -> list:
                     img = img.convert("RGB")
                 width, height = img.size
                 
-                # Отрезаем 10 пикселей снизу
-                new_height = max(1, height - 10)
+                # Отрезаем пиксели снизу согласно настройке конфига
+                new_height = max(1, height - IMAGE_CROP_BOTTOM_PX)
                 cropped = img.crop((0, 0, width, new_height))
-                cropped.save(save_path, "JPEG", quality=95, progressive=False)
+                cropped.save(save_path, "JPEG", quality=IMAGE_JPEG_QUALITY, progressive=False)
                 
             processed_paths.append(save_path)
             

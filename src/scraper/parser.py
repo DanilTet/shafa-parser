@@ -5,7 +5,22 @@ import time
 import requests
 
 from src.models import Product
-from src.config import SAVE_FOLDER
+from src.config import (
+    BROWSER_FALLBACK_WAIT_TIMEOUT,
+    HTTP_HEADERS,
+    HTTP_IMAGE_TIMEOUT,
+    HTTP_PAGE_TIMEOUT,
+    SAVE_FOLDER,
+    SELECTOR_FALLBACK_BRAND_CSS,
+    SELECTOR_FALLBACK_CHARS_XPATH,
+    SELECTOR_FALLBACK_CONDITION_CSS,
+    SELECTOR_FALLBACK_DESC_CSS,
+    SELECTOR_FALLBACK_GALLERY_CURRENT_CSS,
+    SELECTOR_FALLBACK_GALLERY_NEXT_CSS,
+    SELECTOR_FALLBACK_MAIN_PHOTO_CSS,
+    SELECTOR_FALLBACK_PRICE_CSS,
+    SELECTOR_FALLBACK_READ_MORE_XPATH,
+)
 from src.utils.logger import logger
 
 class ShafaParser:
@@ -16,11 +31,7 @@ class ShafaParser:
     """
     def __init__(self):
         self.session = requests.Session()
-        self.session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
-        })
+        self.session.headers.update(HTTP_HEADERS)
 
     def parse_item(self, url: str, fallback_driver=None) -> Product:
         logger.info(f"Сбор данных товара: {url}")
@@ -35,7 +46,7 @@ class ShafaParser:
                 raise
 
     def _parse_via_http(self, url: str) -> Product:
-        resp = self.session.get(url, timeout=12)
+        resp = self.session.get(url, timeout=HTTP_PAGE_TIMEOUT)
         if resp.status_code != 200:
             raise Exception(f"HTTP-статус {resp.status_code}")
 
@@ -160,7 +171,7 @@ class ShafaParser:
         local_paths = []
         for i, photo_url in enumerate(urls, 1):
             try:
-                r = self.session.get(photo_url, timeout=10)
+                r = self.session.get(photo_url, timeout=HTTP_IMAGE_TIMEOUT)
                 if r.status_code == 200:
                     file_path = os.path.join(SAVE_FOLDER, f"photo_{i}.jpg")
                     with open(file_path, "wb") as f:
@@ -179,7 +190,7 @@ class ShafaParser:
         current_tab = driver.current_window_handle
         driver.execute_script("window.open(arguments[0], '_blank');", url)
         driver.switch_to.window(driver.window_handles[-1])
-        wait = WebDriverWait(driver, 10)
+        wait = WebDriverWait(driver, BROWSER_FALLBACK_WAIT_TIMEOUT)
 
         try:
             # Название
@@ -188,35 +199,35 @@ class ShafaParser:
 
             # Описание
             try:
-                read_more = driver.find_element(By.XPATH, "//button[contains(text(), 'читати далі')]")
+                read_more = driver.find_element(By.XPATH, SELECTOR_FALLBACK_READ_MORE_XPATH)
                 driver.execute_script("arguments[0].click();", read_more)
                 time.sleep(0.3)
             except:
                 pass
             
             try:
-                desc_el = driver.find_element(By.CSS_SELECTOR, "p[class='xWgNd3']")
+                desc_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_DESC_CSS)
                 description = desc_el.text.strip()
             except:
                 description = ""
 
             # Цена
             try:
-                price_el = driver.find_element(By.CSS_SELECTOR, "p[class='azxZhr']")
+                price_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_PRICE_CSS)
                 price = price_el.text.strip().split()[0]
             except:
                 price = ""
 
             # Состояние
             try:
-                cond_el = driver.find_element(By.CSS_SELECTOR, "p[class='GEL2FC']")
+                cond_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_CONDITION_CSS)
                 condition = cond_el.text.strip()
             except:
                 condition = ""
 
             # Бренд
             try:
-                brand_el = driver.find_element(By.CSS_SELECTOR, "a[href*='/brands/']")
+                brand_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_BRAND_CSS)
                 brand = brand_el.text.strip()
             except:
                 brand = ""
@@ -224,7 +235,7 @@ class ShafaParser:
             # Характеристики
             characteristics = {}
             try:
-                blocks = driver.find_elements(By.XPATH, '//li[@class="KWwYZP"]')
+                blocks = driver.find_elements(By.XPATH, SELECTOR_FALLBACK_CHARS_XPATH)
                 for b in blocks:
                     k = b.find_element(By.TAG_NAME, "p").text.strip().lower().replace(" ", "_")
                     v = [li.text.strip() for li in b.find_elements(By.TAG_NAME, "li") if li.text.strip()]
@@ -236,7 +247,7 @@ class ShafaParser:
             # Фото через галерею
             downloaded_images = []
             try:
-                main_photo = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "img[class='RugQy_']")))
+                main_photo = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, SELECTOR_FALLBACK_MAIN_PHOTO_CSS)))
                 main_photo.click()
                 time.sleep(0.5)
 
@@ -244,10 +255,10 @@ class ShafaParser:
                 downloaded_urls = set()
                 while True:
                     try:
-                        cur_photo = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "img.ril-image-current")))
+                        cur_photo = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, SELECTOR_FALLBACK_GALLERY_CURRENT_CSS)))
                         src = cur_photo.get_attribute("src")
                         if src and src not in downloaded_urls:
-                            r = self.session.get(src, timeout=10)
+                            r = self.session.get(src, timeout=HTTP_IMAGE_TIMEOUT)
                             fp = os.path.join(SAVE_FOLDER, f"photo_{idx}.jpg")
                             with open(fp, "wb") as f:
                                 f.write(r.content)
@@ -256,7 +267,7 @@ class ShafaParser:
                             idx += 1
                         else:
                             break
-                        next_btn = driver.find_element(By.CSS_SELECTOR, "button.ril-next-button")
+                        next_btn = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_GALLERY_NEXT_CSS)
                         next_btn.click()
                         time.sleep(0.3)
                     except:
@@ -286,4 +297,4 @@ class ShafaParser:
         try:
             self.session.close()
         except:
-            pass
+            pass

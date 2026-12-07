@@ -1,5 +1,17 @@
 import re
 import time
+from src.config import (
+    CABINET_INITIAL_LOAD_SECONDS,
+    CABINET_MAX_NO_NEW_SCROLLS,
+    CABINET_MAX_SCROLLS,
+    PAUSE_SCROLL_CABINET,
+    PAUSE_SCROLL_DONOR,
+    PROFILE_INITIAL_LOAD_SECONDS,
+    PROFILE_MAX_NO_NEW_SCROLLS,
+    PROFILE_MAX_SCROLLS,
+    SHAFA_MEMBER_URL_TEMPLATE,
+    SHAFA_MY_CLOTHES_URL,
+)
 from src.utils.logger import logger
 
 class ProfileScanner:
@@ -31,7 +43,7 @@ class ProfileScanner:
 
         all_items = []
         try:
-            url = f"https://shafa.ua/uk/member/{username}"
+            url = SHAFA_MEMBER_URL_TEMPLATE.format(username=username)
             logger.info(f"Загрузка каталога: {url}")
             driver.get(url)
             time.sleep(3)
@@ -72,8 +84,8 @@ class ProfileScanner:
             return results;
             """
 
-            # Ожидаем появления первых товаров на странице (до 15 секунд)
-            for _ in range(15):
+            # Ожидаем появления первых товаров на странице
+            for _ in range(PROFILE_INITIAL_LOAD_SECONDS):
                 items = driver.execute_script(js_extract)
                 if items and len(items) > 0:
                     all_items = items
@@ -82,12 +94,12 @@ class ProfileScanner:
                 time.sleep(1.0)
 
             consecutive_no_new = 0
-            max_scrolls = 300
+            max_scrolls = PROFILE_MAX_SCROLLS
 
             for step in range(1, max_scrolls + 1):
                 # Прокручиваем страницу вниз
                 driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-                time.sleep(0.7)
+                time.sleep(PAUSE_SCROLL_DONOR)
 
                 items = driver.execute_script(js_extract)
                 count = len(items) if items else 0
@@ -107,8 +119,8 @@ class ProfileScanner:
                     if expected_total and count >= expected_total:
                         logger.info(f"🎉 Собрано 100% объявлений ({count}/{expected_total})!")
                         break
-                    # Если 8 прокруток подряд нет новых данных — каталог точно закончился
-                    if consecutive_no_new >= 8:
+                    # Если подряд нет новых данных — каталог точно закончился
+                    if consecutive_no_new >= PROFILE_MAX_NO_NEW_SCROLLS:
                         break
                 else:
                     # Если товары еще не появились, продолжаем ждать
@@ -138,7 +150,7 @@ class ProfileScanner:
         target_items = []
         current_tab = driver.current_window_handle
 
-        driver.execute_script("window.open('https://shafa.ua/my/clothes', '_blank');")
+        driver.execute_script(f"window.open('{SHAFA_MY_CLOTHES_URL}', '_blank');")
         driver.switch_to.window(driver.window_handles[-1])
 
         try:
@@ -184,7 +196,7 @@ class ProfileScanner:
             # Активное ожидание появления первого товара (до 20 секунд)
             logger.info("Ожидание загрузки страницы /my/clothes...")
             loaded = False
-            for wait_step in range(20):
+            for wait_step in range(CABINET_INITIAL_LOAD_SECONDS):
                 time.sleep(1.0)
 
                 # Проверяем, не произошёл ли редирект на страницу входа
@@ -213,9 +225,9 @@ class ProfileScanner:
             consecutive_no_new = 0
             last_count = len(target_items)
 
-            for step in range(1, 100):
+            for step in range(1, CABINET_MAX_SCROLLS):
                 driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-                time.sleep(0.6)
+                time.sleep(PAUSE_SCROLL_CABINET)
 
                 items = driver.execute_script(js_extract)
                 count = len(items) if items else 0
@@ -229,7 +241,7 @@ class ProfileScanner:
                         logger.info(f"Прокрутка {step}: собрано {count} объявлений...")
                 else:
                     consecutive_no_new += 1
-                    if consecutive_no_new >= 6:
+                    if consecutive_no_new >= CABINET_MAX_NO_NEW_SCROLLS:
                         break
 
             logger.info(f"Личный кабинет: обнаружено {len(target_items)} активных объявлений для сверки.")

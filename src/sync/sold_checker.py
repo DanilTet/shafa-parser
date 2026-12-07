@@ -1,10 +1,16 @@
 import difflib
 import re
+from src.config import (
+    AUDIT_FUZZY_TITLE_THRESHOLD,
+    AUDIT_MIN_DONOR_CATALOG_RATIO,
+    AUDIT_MIN_TRACKED_FOR_RATIO_GUARD,
+    AUDIT_SLUG_WORDS_THRESHOLD,
+)
+from src.dictionaries import STOP_WORDS
 from src.sync.profile_store import ProfileStore
 from src.scraper.profile_scanner import ProfileScanner
 from src.utils.logger import logger
 from src.sync.matching_utils import (
-    STOP_WORDS,
     detect_garment_type,
     is_relisted_match
 )
@@ -74,7 +80,10 @@ class SoldChecker:
                 progress_callback("Ошибка: страница донора не загрузилась. Аудит отменен.", 1.0)
             return []
 
-        if len(live_donor_ids) < len(tracked_items) * 0.15 and len(tracked_items) > 30:
+        if (
+            len(live_donor_ids) < len(tracked_items) * AUDIT_MIN_DONOR_CATALOG_RATIO
+            and len(tracked_items) > AUDIT_MIN_TRACKED_FOR_RATIO_GUARD
+        ):
             logger.error(f"⚠️ Каталог донора '{username}' загрузился не полностью ({len(live_donor_ids)} из {len(tracked_items)}). Аудит отменен для безопасности.")
             if progress_callback:
                 progress_callback("Ошибка: каталог загружен не полностью. Повторите попытку.", 1.0)
@@ -253,7 +262,7 @@ class SoldChecker:
                                 best_slug_score = score
                                 best_slug_item = u_item
                                 
-                if best_slug_score >= 0.70 and best_slug_item:
+                if best_slug_score >= AUDIT_SLUG_WORDS_THRESHOLD and best_slug_item:
                     matched_user_item = best_slug_item
                     match_type = f"slug_words ({int(best_slug_score * 100)}%)"
 
@@ -304,7 +313,7 @@ class SoldChecker:
                         best_score = score
                         best_item = u_item
                 
-                if best_score >= 0.70 and best_item:
+                if best_score >= AUDIT_FUZZY_TITLE_THRESHOLD and best_item:
                     matched_user_item = best_item
                     match_type = f"fuzzy_title ({int(best_score * 100)}%)"
 

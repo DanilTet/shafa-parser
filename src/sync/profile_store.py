@@ -3,6 +3,7 @@ import json
 import re
 from datetime import datetime
 from src.config import SYNC_PROFILES_DIR
+from src.dictionaries import RESERVE_STATUS_WORDS
 from src.utils.logger import logger
 from src.sync.matching_utils import is_relisted_match, normalize_slug, normalize_title
 
@@ -105,7 +106,7 @@ class ProfileStore:
                     relinked_entry = profile_data.pop(matched_old_id)
                     relinked_entry["item_id"] = item_id
                     relinked_entry["url"] = item.get("url", relinked_entry.get("url", ""))
-                    if item.get("title") and item["title"].lower() not in ("резерв", "продано", "бронь"):
+                    if item.get("title") and item["title"].lower() not in RESERVE_STATUS_WORDS:
                         relinked_entry["title"] = item["title"]
                     if item.get("price"):
                         relinked_entry["price"] = str(item["price"])
@@ -216,7 +217,7 @@ class ProfileStore:
             entry["item_id"] = new_id
             entry["url"] = new_item_data.get("url", entry.get("url", ""))
             new_title = new_item_data.get("title", "")
-            if new_title and new_title.lower() not in ("резерв", "продано", "бронь"):
+            if new_title and new_title.lower() not in RESERVE_STATUS_WORDS:
                 entry["title"] = new_title
             entry["donor_state"] = "active"
             profile_data[new_id] = entry

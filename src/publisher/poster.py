@@ -8,7 +8,46 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.common.keys import Keys
 
 from src.models import Product
-from src.config import CHROME_PROFILE_PATH
+from src.config import (
+    CHROME_PROFILE_PATH,
+    CONFIRM_FINAL_URL_TIMEOUT,
+    CONFIRM_NO_ADS_TIMEOUT,
+    CONFIRM_PRODUCT_PAGE_TIMEOUT,
+    CONFIRM_TRANSITION_TIMEOUT,
+    HIDDEN_WINDOW_HEIGHT,
+    HIDDEN_WINDOW_WIDTH,
+    HIDDEN_WINDOW_X,
+    HIDDEN_WINDOW_Y,
+    PAUSE_BETWEEN_PHOTOS,
+    PHOTO_UPLOAD_TIMEOUT,
+    SELECTOR_AUTH_FORM_OR_PROFILE_XPATH,
+    SELECTOR_AUTH_LOGIN_BUTTON_XPATH,
+    SELECTOR_BRAND_INPUT_XPATH,
+    SELECTOR_CATEGORY_LIST_XPATH,
+    SELECTOR_CATEGORY_MODAL_BUTTONS_XPATH,
+    SELECTOR_CATEGORY_MODAL_XPATH,
+    SELECTOR_CATEGORY_RECOMMENDED_XPATH,
+    SELECTOR_CHAR_LABELS_XPATH,
+    SELECTOR_CONFIRM_PUBLISH_XPATH,
+    SELECTOR_DEACTIVATE_BTN_XPATH,
+    SELECTOR_DROPDOWN_MENU_CSS,
+    SELECTOR_KEYWORDS_INPUT_XPATH,
+    SELECTOR_NO_ADS_XPATH,
+    SELECTOR_PRICE_INPUT_XPATH,
+    SELECTOR_PRODUCT_PAGE_XPATH,
+    SELECTOR_TITLE_INPUT_XPATH,
+    SELECTOR_UPLOAD_INPUT_CSS,
+    SELENIUM_WAIT_TIMEOUT,
+    SHAFA_NEW_ITEM_URL,
+    SHAFA_PRODUCT_SHORT_URL_TEMPLATE,
+)
+from src.dictionaries import (
+    CONDITION_SYNONYMS,
+    SIZE_GRID_TABS,
+    SIZE_TABS_ALPHA,
+    SIZE_TABS_KIDS_HEIGHT,
+    SIZE_TABS_RANGE,
+)
 from src.utils.logger import logger
 from src.utils.display_utils import get_secondary_monitor
 from src.publisher.category_matcher import (
@@ -30,8 +69,8 @@ class ShafaPoster:
         target_monitor = None
         if hidden_mode:
             logger.info("🫥 Скрытый режим: браузер запущен в фоне (без отображения на экране).")
-            options.add_argument("--window-position=-10000,-10000")
-            options.add_argument("--window-size=1280,900")
+            options.add_argument(f"--window-position={HIDDEN_WINDOW_X},{HIDDEN_WINDOW_Y}")
+            options.add_argument(f"--window-size={HIDDEN_WINDOW_WIDTH},{HIDDEN_WINDOW_HEIGHT}")
         elif use_secondary_monitor:
             target_monitor = get_secondary_monitor()
             if target_monitor:
@@ -58,7 +97,7 @@ class ShafaPoster:
 
         if hidden_mode:
             try:
-                self.driver.set_window_position(-10000, -10000)
+                self.driver.set_window_position(HIDDEN_WINDOW_X, HIDDEN_WINDOW_Y)
             except Exception:
                 pass
         elif target_monitor:
@@ -70,7 +109,7 @@ class ShafaPoster:
         else:
             self.driver.maximize_window()
 
-        self.wait = WebDriverWait(self.driver, 15)
+        self.wait = WebDriverWait(self.driver, SELENIUM_WAIT_TIMEOUT)
         self._initial_tab_consumed = False
 
     def reveal_window(self, use_secondary_monitor: bool = True):
@@ -102,7 +141,7 @@ class ShafaPoster:
         """Проверяет, авторизован ли пользователь на Shafa.ua."""
         try:
             logger.info("Проверка статуса авторизации на Shafa.ua...")
-            self.driver.get("https://shafa.ua/uk/new")
+            self.driver.get(SHAFA_NEW_ITEM_URL)
             time.sleep(2)
             current_url = self.driver.current_url.lower()
 
@@ -114,7 +153,7 @@ class ShafaPoster:
             # Проверяем, есть ли на странице элементы формы создания объявления или профиля
             form_elements = self.driver.find_elements(
                 By.XPATH,
-                "//input[@name='titleUk'] | //input[@type='file'] | //a[contains(@href, '/member/')] | //a[contains(@href, '/my/')]"
+                SELECTOR_AUTH_FORM_OR_PROFILE_XPATH
             )
             if form_elements:
                 logger.info("✅ Авторизация подтверждена!")
@@ -123,7 +162,7 @@ class ShafaPoster:
             # Дополнительная проверка на наличие кнопки входа
             login_buttons = self.driver.find_elements(
                 By.XPATH,
-                "//a[contains(@href, '/login')] | //button[contains(., 'Увійти')] | //button[contains(., 'Вхід')]"
+                SELECTOR_AUTH_LOGIN_BUTTON_XPATH
             )
             if login_buttons:
                 logger.warning("Найдена кнопка входа: пользователь не авторизован.")
@@ -142,11 +181,11 @@ class ShafaPoster:
         if not self._initial_tab_consumed:
             logger.info("Использование текущей вкладки для создания объявления...")
             if "/new" not in self.driver.current_url.lower():
-                self.driver.get("https://shafa.ua/uk/new")
+                self.driver.get(SHAFA_NEW_ITEM_URL)
             self._initial_tab_consumed = True
         else:
             logger.info("Открытие новой вкладки для создания следующего объявления...")
-            self.driver.execute_script("window.open('https://shafa.ua/uk/new', '_blank');")
+            self.driver.execute_script(f"window.open('{SHAFA_NEW_ITEM_URL}', '_blank');")
             self.driver.switch_to.window(self.driver.window_handles[-1])
 
         self._upload_photos(image_paths)
@@ -224,7 +263,7 @@ class ShafaPoster:
         except:
             pass
 
-    def _wait_for_photos_uploaded(self, expected_count: int, timeout: int = 45):
+    def _wait_for_photos_uploaded(self, expected_count: int, timeout: int = PHOTO_UPLOAD_TIMEOUT):
         """Динамически ожидает полной загрузки и рендера всех фото сервером Шафы."""
         logger.info(f"Ожидание полной обработки всех {expected_count} фото сервером Шафы...")
         start_time = time.time()
@@ -263,12 +302,12 @@ class ShafaPoster:
             
         logger.info(f"Загрузка {len(image_paths)} фотографий...")
         try:
-            upload_input = self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, 'input[type="file"]')))
+            upload_input = self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, SELECTOR_UPLOAD_INPUT_CSS)))
             
             for i, path in enumerate(image_paths, 1):
                 upload_input.send_keys(path)
                 logger.info(f"Фото {i}/{len(image_paths)} отправлено.")
-                time.sleep(1.2)
+                time.sleep(PAUSE_BETWEEN_PHOTOS)
                 
             self._wait_for_photos_uploaded(len(image_paths))
             
@@ -278,7 +317,7 @@ class ShafaPoster:
     def _fill_basic_text_fields(self, product: Product):
         logger.info("Заполнение названия и описания...")
         try:
-            title_field = self.wait.until(EC.visibility_of_element_located((By.XPATH, "//input[@name='titleUk']")))
+            title_field = self.wait.until(EC.visibility_of_element_located((By.XPATH, SELECTOR_TITLE_INPUT_XPATH)))
             self._safe_input(title_field, product.title)
             logger.info("Название вставлено.")
 
@@ -297,8 +336,7 @@ class ShafaPoster:
         try:
             modals = self.driver.find_elements(
                 By.XPATH,
-                "//p[normalize-space(text())='Виберіть категорію' or normalize-space(text())='Выберите категорию']"
-                " | //div[contains(@class, 'modal') and .//*[contains(text(), 'категор')]]"
+                SELECTOR_CATEGORY_MODAL_XPATH
             )
             for m in modals:
                 if m.is_displayed():
@@ -324,12 +362,7 @@ class ShafaPoster:
         # ЭТАП 1: Выбор из блока «Рекомендовані категорії» (приоритет)
         # -------------------------------------------------------------
         rec_buttons = []
-        rec_xpath = (
-            "//p[contains(text(), 'Рекомендовані') or contains(text(), 'Рекомендованные')]"
-            "/ancestor::div[contains(@class, 'lgtnl3') or .//ul]//button"
-            " | //div[contains(@class, 'lgtnl3')]//button"
-            " | //ul[contains(@class, 'I6ysXv')]//button"
-        )
+        rec_xpath = SELECTOR_CATEGORY_RECOMMENDED_XPATH
 
         # Ожидаем подгрузку блока рекомендаций сервером Shafa (до 4 сек)
         for _ in range(8):
@@ -387,12 +420,7 @@ class ShafaPoster:
         # -------------------------------------------------------------
         logger.info("ℹ️ Рекомендации не подошли или отсутствуют. Попытка навигации по общему списку категорий...")
         try:
-            list_xpath = (
-                "//p[contains(text(), 'Або виберіть') or contains(text(), 'Или выберите')]"
-                "/ancestor::div[contains(@class, 'U_OD58') or .//ul]//button"
-                " | //div[contains(@class, 'U_OD58')]//button"
-                " | //ul[contains(@class, 'Y5sM3M')]//button"
-            )
+            list_xpath = SELECTOR_CATEGORY_LIST_XPATH
             list_buttons = self.driver.find_elements(By.XPATH, list_xpath)
 
             # Определяем корневую категорию для клика
@@ -422,7 +450,7 @@ class ShafaPoster:
 
                 modal_btns = self.driver.find_elements(
                     By.XPATH,
-                    "//div[contains(@class, 'modal') or .//p[contains(text(), 'Виберіть категорію') or contains(text(), 'Выберите категорию')]]//button"
+                    SELECTOR_CATEGORY_MODAL_BUTTONS_XPATH
                 )
 
                 leaf_clicked = False
@@ -459,20 +487,8 @@ class ShafaPoster:
         # Синонимы состояний на случай несовпадения локалей (UK <-> RU)
         condition_synonyms = [product.condition]
         cond_lower = product.condition.strip().lower()
-        condition_map = {
-            "новий": ["новий", "новый"],
-            "новый": ["новий", "новый"],
-            "ідеальний": ["ідеальний", "идеальный", "идеальное", "ідеальне"],
-            "идеальный": ["ідеальний", "идеальный", "идеальное", "ідеальне"],
-            "дуже хороший": ["дуже хороший", "очень хорошее", "очень хороший", "дуже добре"],
-            "очень хорошее": ["дуже хороший", "очень хорошее", "очень хороший"],
-            "хороший": ["хороший", "хорошее", "добрий"],
-            "хорошее": ["хороший", "хорошее", "добрий"],
-            "задовільний": ["задовільний", "удовлетворительное", "удовлетворительный"],
-            "удовлетворительное": ["задовільний", "удовлетворительное", "удовлетворительный"],
-        }
-        if cond_lower in condition_map:
-            condition_synonyms = condition_map[cond_lower]
+        if cond_lower in CONDITION_SYNONYMS:
+            condition_synonyms = CONDITION_SYNONYMS[cond_lower]
 
         try:
             for cond_candidate in condition_synonyms:
@@ -499,12 +515,12 @@ class ShafaPoster:
             return
         logger.info(f"Выбор бренда: {product.brand}...")
         try:
-            brand_xpath = "//*[text()='Бренд']/following::input[@role='combobox'][1]"
+            brand_xpath = SELECTOR_BRAND_INPUT_XPATH
             brand_input = self.wait.until(EC.visibility_of_element_located((By.XPATH, brand_xpath)))
             self._safe_input(brand_input, product.brand)
             time.sleep(0.8)
 
-            dropdown = self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "div[class*='menu']")))
+            dropdown = self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, SELECTOR_DROPDOWN_MENU_CSS)))
             options = dropdown.find_elements(By.XPATH, ".//div")
             for option in options:
                 try:
@@ -580,15 +596,7 @@ class ShafaPoster:
         logger.info(f"Подбор размерной сетки для: {parsed_size_candidates}")
 
         # 2. Проверяем, есть ли на странице вкладки переключения сеток (Міжнародний, Європейський, etc.)
-        all_possible_tabs = [
-            "За зростом",
-            "Український",
-            "Міжнародний",
-            "Європейський",
-            "За віком",
-            "Довжина устілки",
-            "Виробника"
-        ]
+        all_possible_tabs = SIZE_GRID_TABS
 
         # Ищем любые отображаемые кнопки вкладок на форме
         visible_tab_elements = []
@@ -634,11 +642,11 @@ class ShafaPoster:
             tabs_to_check = all_possible_tabs
             if has_range:
                 # Диапазонные размеры (например: 60-62, 42-44, 48-50, 52-54) есть ТОЛЬКО в Украинской сетке!
-                tabs_to_check = ["Український", "Міжнародний", "Європейський", "За зростом", "За віком", "Виробника"]
+                tabs_to_check = SIZE_TABS_RANGE
             elif has_kids_height and not has_alpha:
-                tabs_to_check = ["За зростом", "Український", "Міжнародний", "Європейський", "За віком", "Виробника"]
+                tabs_to_check = SIZE_TABS_KIDS_HEIGHT
             elif has_alpha:
-                tabs_to_check = ["Міжнародний", "Український", "Європейський", "За зростом", "Виробника"]
+                tabs_to_check = SIZE_TABS_ALPHA
 
             best_tab = None
             best_buttons = []
@@ -729,7 +737,7 @@ class ShafaPoster:
         time.sleep(3)
         
         try:
-            labels = self.driver.find_elements(By.XPATH, "//form//section//li/div/p[1]")
+            labels = self.driver.find_elements(By.XPATH, SELECTOR_CHAR_LABELS_XPATH)
             for label_el in labels:
                 try:
                     full_text = label_el.text.strip()
@@ -811,7 +819,7 @@ class ShafaPoster:
                             time.sleep(1)
                             
                             try:
-                                dropdown = self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "div[class*='menu']")))
+                                dropdown = self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, SELECTOR_DROPDOWN_MENU_CSS)))
                                 for option in dropdown.find_elements(By.XPATH, ".//div"):
                                     if option.text.strip().lower() == val.lower():
                                         self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", option)
@@ -838,7 +846,7 @@ class ShafaPoster:
             return
         logger.info("Заполнение цены (финальный этап)...")
         try:
-            price_field = self.wait.until(EC.visibility_of_element_located((By.XPATH, "//input[@name='price']")))
+            price_field = self.wait.until(EC.visibility_of_element_located((By.XPATH, SELECTOR_PRICE_INPUT_XPATH)))
             self._safe_input(price_field, product.price)
             price_field.send_keys(Keys.TAB)
             time.sleep(0.5)
@@ -860,7 +868,7 @@ class ShafaPoster:
             # --- Шаг 1: Нажимаем "Додати річ" ---
             logger.info("Подготовка к публикации, стабилизация формы...")
             time.sleep(1.5)
-            confirm_btn_xpath = "//button[@class='vFhB6y vOHxES aVcdmD' and text()='Додати річ']"
+            confirm_btn_xpath = SELECTOR_CONFIRM_PUBLISH_XPATH
             confirm_btn = self.wait.until(EC.element_to_be_clickable((By.XPATH, confirm_btn_xpath)))
             self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", confirm_btn)
             time.sleep(0.5)
@@ -870,12 +878,8 @@ class ShafaPoster:
             # --- Шаг 2: Нажимаем "Опублікувати без реклами" ---
             # Важно: ищем именно тег //a (а не //*, который захватывает родительские div/body!)
             # Также проверяем href на наличие '/thanks'
-            no_ads_xpath = (
-                "//a[contains(@href, '/thanks')] | "
-                "//a[contains(normalize-space(.), 'без реклами') or contains(normalize-space(.), 'без рекламы')] | "
-                "//button[contains(normalize-space(.), 'без реклами') or contains(normalize-space(.), 'без рекламы')]"
-            )
-            no_ads_link = _WDW(self.driver, 20).until(
+            no_ads_xpath = SELECTOR_NO_ADS_XPATH
+            no_ads_link = _WDW(self.driver, CONFIRM_NO_ADS_TIMEOUT).until(
                 EC.element_to_be_clickable((By.XPATH, no_ads_xpath))
             )
 
@@ -906,12 +910,9 @@ class ShafaPoster:
                 self.driver.get(thanks_href)
 
             # --- Шаг 3: Нажимаем "Сторінка товару" ---
-            product_page_xpath = (
-                "//a[contains(@href, '/p/')] | "
-                "//a[contains(normalize-space(.), 'Сторінка товару') or contains(normalize-space(.), 'Страница товара')]"
-            )
+            product_page_xpath = SELECTOR_PRODUCT_PAGE_XPATH
             try:
-                product_page_link = _WDW(self.driver, 15).until(
+                product_page_link = _WDW(self.driver, CONFIRM_PRODUCT_PAGE_TIMEOUT).until(
                     EC.element_to_be_clickable((By.XPATH, product_page_xpath))
                 )
 
@@ -933,7 +934,7 @@ class ShafaPoster:
                 logger.warning(f"Не удалось нажать 'Сторінка товару' ({e_step3}). Пробуем прямой переход...")
                 # Запасной путь: если ID известен, открываем напрямую /p/ID
                 if extracted_id:
-                    direct_p_url = f"https://shafa.ua/uk/p/{extracted_id}"
+                    direct_p_url = SHAFA_PRODUCT_SHORT_URL_TEMPLATE.format(item_id=extracted_id)
                     logger.info(f"Прямой переход на эндпоинт товара: {direct_p_url}")
                     self.driver.get(direct_p_url)
 
@@ -943,7 +944,7 @@ class ShafaPoster:
                 def _is_transitioned(d):
                     u = d.current_url
                     return ("/p/" in u) or (extracted_id and extracted_id in u) or ("/new" not in u and "/thanks" not in u)
-                _WDW(self.driver, 10).until(_is_transitioned)
+                _WDW(self.driver, CONFIRM_TRANSITION_TIMEOUT).until(_is_transitioned)
             except Exception:
                 pass
 
@@ -965,7 +966,7 @@ class ShafaPoster:
                 return "shafa.ua" in url and "/new" not in url and "/p/" not in url
 
             try:
-                _WDW(self.driver, 15).until(_is_final_product_url)
+                _WDW(self.driver, CONFIRM_FINAL_URL_TIMEOUT).until(_is_final_product_url)
             except Exception:
                 pass
 
@@ -998,7 +999,7 @@ class ShafaPoster:
 
         try:
             # 🟢 ИДЕАЛЬНЫЙ XPATH: Ищем по тексту плейсхолдера, который лежит прямо рядом с input
-            keyword_xpath = "//div[text()='Введіть ключові слова']/following-sibling::div//input"
+            keyword_xpath = SELECTOR_KEYWORDS_INPUT_XPATH
             
             # Срабатывает моментально!
             keyword_input = self.wait.until(EC.presence_of_element_located((By.XPATH, keyword_xpath)))
@@ -1017,7 +1018,7 @@ class ShafaPoster:
                 time.sleep(1)
 
                 try:
-                    dropdown = self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "div[class*='menu']")))
+                    dropdown = self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, SELECTOR_DROPDOWN_MENU_CSS)))
                     options = dropdown.find_elements(By.XPATH, ".//div")
                     selected = False
                     for option in options:
@@ -1047,7 +1048,7 @@ class ShafaPoster:
         time.sleep(3)
 
         try:
-            deactivate_btn = self.wait.until(EC.element_to_be_clickable((By.XPATH, "//button[contains(., 'Деактивувати')]")))
+            deactivate_btn = self.wait.until(EC.element_to_be_clickable((By.XPATH, SELECTOR_DEACTIVATE_BTN_XPATH)))
             self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", deactivate_btn)
             time.sleep(0.5)
             self.driver.execute_script("arguments[0].click();", deactivate_btn)

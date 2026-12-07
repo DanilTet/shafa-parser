@@ -2,12 +2,7 @@ import logging
 import os
 from logging.handlers import RotatingFileHandler
 
-from src.config import DATA_DIR
-
-LOG_DIR = os.path.join(DATA_DIR, "logs")
-LOG_FILE_PATH = os.path.join(LOG_DIR, "shafa.log")
-LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 МБ
-LOG_BACKUP_COUNT = 3
+from src.config import LOG_BACKUP_COUNT, LOG_DIR, LOG_FILE_PATH, LOG_MAX_BYTES
 
 
 def setup_logger():

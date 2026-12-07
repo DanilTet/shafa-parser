@@ -5,55 +5,13 @@
 import re
 import difflib
 
-GARMENT_TYPES = {
-    "hudi": {"hudi", "hoodie", "худі", "толстовка"},
-    "svitshot": {"svitshot", "sweatshirt", "світшот"},
-    "sorochka": {"sorochka", "rubashka", "shirt", "сорочка", "рубашка"},
-    "futbolka": {"futbolka", "tshirt", "tee", "футболка"},
-    "polo": {"polo", "поло"},
-    "mayka": {"mayka", "tank", "майка"},
-    "dzhinsi": {"dzhinsi", "jeans", "джинси", "джинсы"},
-    "shtani": {"shtani", "bryuki", "pants", "trousers", "chinos", "штани", "брюки", "чиноси"},
-    "shorti": {"shorti", "shorts", "шорти", "шорты"},
-    "svetr": {"svetr", "sweater", "джемпер", "dzhemper", "пуловер", "pulover", "светр", "свитер", "kofta", "кофта"},
-    "kurtka": {"kurtka", "jacket", "куртка", "вітровка", "vitrovka", "пуховик"},
-    "bluza": {"bluza", "blouse", "блуза", "блузка"},
-    "suknya": {"suknya", "plattia", "dress", "сукня", "плаття", "платье"},
-    "spidnitsya": {"spidnitsya", "skirt", "спідниця", "юбка"},
-    "krosivki": {"krosivki", "sneakers", "кросівки", "кроссовки", "кеди", "kedi"},
-    "tufli": {"tufli", "shoes", "туфлі", "туфли", "черевики", "chereviki", "ботинки"},
-    "remin": {"remin", "belt", "ремінь", "ремень", "пояс", "poyas"}
-}
-
-STOP_WORDS = {
-    # Пол и аудитория
-    "cholovichiy", "cholovicha", "choloviche", "cholovichi", "cholovik", "cholovikam", "choloviki",
-    "zhinochiy", "zhinocha", "zhinoche", "zhinochi", "zhinka", "zhinkam", "zhinki",
-    "uniseks", "unisex", "dityachiy", "dityacha", "dityache",
-    # Описательные характеристики
-    "rozmir", "size", "stan", "idealniy", "horoshiy", "noviy", "vintage", "vintazh", "original",
-    "dlya", "vid", "bez", "kolir", "tsina", "super", "top", "brend", "brendu", "napis", "napisom",
-    "print", "printom", "komir", "zamok", "gudziki",
-    # Рукава и фасоны
-    "dovgiy", "korotkiy", "rukav", "rukavom", "dovgim", "korotkim", "rukava",
-    # Материалы
-    "bavovna", "bavovnyaniy", "bavovnyana", "koton", "cotton", "poliester", "viskoza", "viscoza",
-    "elastan", "lyon", "vovna", "akril", "shkira", "zamsha", "pure", "100",
-    # Цвета
-    "chorna", "chorniy", "chorne", "chorni", "bila", "biliy", "bile", "bili",
-    "sira", "siriy", "sire", "siri", "sinya", "siniy", "sinye", "sini",
-    "chervona", "chervoniy", "zelena", "zeleniy", "zhovta", "zhovtiy",
-    "bezheva", "bezheviy", "korichneva", "korichneviy", "rozheva", "rozheviy",
-    "blakitna", "blakitniy", "haki", "kamuflyazh",
-    # Технические служебные слова Шафы
-    "zapovneno", "zapovnena", "rezerv", "prodano", "bron"
-}
-
-LETTER_SIZES = {
-    "xxxs": "xxxs", "xxs": "xxs", "xs": "xs", "s": "s", "m": "m", "l": "l",
-    "xl": "xl", "xxl": "xxl", "2xl": "xxl", "xxxl": "xxxl", "3xl": "xxxl",
-    "4xl": "xxxxl", "5xl": "xxxxxl"
-}
+from src.config import (
+    PRICE_MAX_DIFF_RATIO,
+    RELIST_FUZZY_TITLE_THRESHOLD,
+    RELIST_SLUG_OVERLAP_THRESHOLD,
+    RELIST_TITLE_WORDS_THRESHOLD,
+)
+from src.dictionaries import GARMENT_TYPES, LETTER_SIZES, STOP_WORDS
 
 
 def detect_garment_type(text: str) -> str | None:
@@ -97,7 +55,7 @@ def extract_item_sizes(text: str) -> set[str]:
     return found
 
 
-def check_price_proximity(p1_str, p2_str, max_ratio: float = 0.35) -> bool:
+def check_price_proximity(p1_str, p2_str, max_ratio: float = PRICE_MAX_DIFF_RATIO) -> bool:
     """
     Проверяет, не отличается ли цена слишком сильно (по умолчанию не более 35%).
     Если цена не указана у одного из товаров — не блокирует.
@@ -155,7 +113,7 @@ def is_relisted_match(item_a: dict, item_b: dict) -> tuple[bool, float, str]:
     # 3. Проверка близости цены
     price_a = item_a.get("price")
     price_b = item_b.get("price")
-    if not check_price_proximity(price_a, price_b, max_ratio=0.35):
+    if not check_price_proximity(price_a, price_b, max_ratio=PRICE_MAX_DIFF_RATIO):
         return False, 0.0, "wildly_different_price"
 
     # 4. Точное совпадение нормализованного слага
@@ -183,13 +141,13 @@ def is_relisted_match(item_a: dict, item_b: dict) -> tuple[bool, float, str]:
         common_slug = words_slug_a & words_slug_b
         if len(common_slug) >= 2:
             score = len(common_slug) / min(len(words_slug_a), len(words_slug_b))
-            if score >= 0.75:
+            if score >= RELIST_SLUG_OVERLAP_THRESHOLD:
                 return True, score, f"slug_overlap_{int(score*100)}"
 
     # 7. Нечеткое совпадение названий (Fuzzy SequenceMatcher)
     if title_a_norm and title_b_norm and len(title_a_norm) > 8 and len(title_b_norm) > 8:
         ratio = difflib.SequenceMatcher(None, title_a_norm, title_b_norm).ratio()
-        if ratio >= 0.82:
+        if ratio >= RELIST_FUZZY_TITLE_THRESHOLD:
             return True, ratio, f"fuzzy_title_{int(ratio*100)}"
 
     # 8. Пересечение слов в названии (кириллица + латиница)
@@ -199,7 +157,7 @@ def is_relisted_match(item_a: dict, item_b: dict) -> tuple[bool, float, str]:
         common_title = words_title_a & words_title_b
         if len(common_title) >= 2:
             score = len(common_title) / min(len(words_title_a), len(words_title_b))
-            if score >= 0.80:
+            if score >= RELIST_TITLE_WORDS_THRESHOLD:
                 return True, score, f"title_words_{int(score*100)}"
 
     return False, 0.0, "no_match"
