@@ -1,3 +1,4 @@
+import os
 import time
 import re
 from selenium import webdriver
@@ -28,6 +29,7 @@ from src.config import (
     SELECTOR_CATEGORY_MODAL_XPATH,
     SELECTOR_CATEGORY_RECOMMENDED_XPATH,
     SELECTOR_CHAR_LABELS_XPATH,
+    SELECTOR_CONFIRM_PUBLISH_FALLBACK_XPATH,
     SELECTOR_CONFIRM_PUBLISH_XPATH,
     SELECTOR_DEACTIVATE_BTN_XPATH,
     SELECTOR_DROPDOWN_MENU_CSS,
@@ -56,11 +58,43 @@ from src.publisher.category_matcher import (
     get_category_synonyms,
 )
 
+def check_chrome_profile_lock(profile_path: str):
+    """
+    Проверяет, не занят ли профиль Chrome другим активным процессом
+    (через SingletonLock или заблокированный файл lockfile в Windows).
+    """
+    if not profile_path:
+        return
+    if not os.path.exists(profile_path):
+        return
+
+    singleton_lock_path = os.path.join(profile_path, "SingletonLock")
+    if os.path.lexists(singleton_lock_path):
+        raise RuntimeError(
+            "Профиль браузера бота уже занят (обнаружен SingletonLock). "
+            "Закройте ранее открытое окно браузера бота и повторите попытку."
+        )
+
+    win_lockfile_path = os.path.join(profile_path, "lockfile")
+    if os.path.exists(win_lockfile_path):
+        try:
+            os.remove(win_lockfile_path)
+        except PermissionError as err:
+            raise RuntimeError(
+                "Профиль браузера бота уже используется другим запущенным окном Chrome. "
+                "Закройте открытое окно браузера бота и повторите попытку."
+            ) from err
+
+
 class ShafaPoster:
     def __init__(self, use_secondary_monitor: bool = True, hidden_mode: bool = False):
+        self.driver = None
         self.hidden_mode = hidden_mode
         self.use_secondary_monitor = use_secondary_monitor
         logger.info("Запуск браузера для публикации...")
+
+        check_chrome_profile_lock(CHROME_PROFILE_PATH)
+
         options = Options()
         options.add_argument(f"--user-data-dir={CHROME_PROFILE_PATH}")
         options.add_argument("--disable-blink-features=AutomationControlled")
@@ -86,14 +120,21 @@ class ShafaPoster:
         try:
             self.driver = webdriver.Chrome(options=options)
         except Exception as e:
-            if "DevToolsActivePort" in str(e) or "crashed" in str(e):
-                logger.warning("⚠️ Обнаружен конфликт или зависший процесс Chrome. Выполняется очистка и повторный запуск...")
-                import subprocess
-                subprocess.run("taskkill /F /IM chrome.exe /IM chromedriver.exe", shell=True, capture_output=True)
-                time.sleep(1.5)
-                self.driver = webdriver.Chrome(options=options)
-            else:
-                raise
+            self.close()
+            error_text = str(e)
+            if (
+                "DevToolsActivePort" in error_text
+                or "user data directory is already in use" in error_text
+                or "profile appears to be in use" in error_text
+                or "SingletonLock" in error_text
+            ):
+                user_msg = (
+                    "Не удалось запустить браузер: профиль Chrome бота занят другим окном. "
+                    "Закройте ранее открытое окно браузера бота и повторите попытку."
+                )
+                logger.error(user_msg)
+                raise RuntimeError(user_msg) from e
+            raise
 
         if hidden_mode:
             try:
@@ -213,17 +254,29 @@ class ShafaPoster:
         
         logger.info("=== ВСЕ ДОСТУПНЫЕ ПОЛЯ ЗАПОЛНЕНЫ ===")
 
-        # 7. ДЕАКТИВАЦИЯ СТАРОГО ОБЪЯВЛЕНИЯ
-        if deactivate_original:
-            logger.info("Запуск процесса деактивации старого товара...")
-            self.deactivate_original(product.original_url)
-
-        # Нажатие на кнопку подтверждения публикации
+        # 7. Подтверждение публикации нового товара
         new_url = None
         if auto_publish:
             new_url = self.confirm_publish()
+            if new_url:
+                # 8. Деактивация старого объявления СТРОГО ПОСЛЕ успешной публикации нового
+                if deactivate_original:
+                    logger.info("Запуск процесса деактивации старого товара после подтвержденной публикации...")
+                    self.deactivate_original(product.original_url)
+            else:
+                if deactivate_original:
+                    logger.warning(
+                        "⚠️ Публикация нового товара не подтверждена (URL не получен). "
+                        "Деактивация оригинала отменена."
+                    )
         else:
             logger.info("Автопубликация отключена. Товар готов к ручной проверке.")
+            if deactivate_original:
+                logger.warning(
+                    "⚠️ Деактивация оригинала пропущена, так как автопубликация отключена "
+                    "и новый товар еще не опубликован."
+                )
+
         return new_url
 
     def _safe_input(self, element, text):
@@ -868,8 +921,20 @@ class ShafaPoster:
             # --- Шаг 1: Нажимаем "Додати річ" ---
             logger.info("Подготовка к публикации, стабилизация формы...")
             time.sleep(1.5)
-            confirm_btn_xpath = SELECTOR_CONFIRM_PUBLISH_XPATH
-            confirm_btn = self.wait.until(EC.element_to_be_clickable((By.XPATH, confirm_btn_xpath)))
+            confirm_btn = None
+            try:
+                confirm_btn = self.wait.until(
+                    EC.element_to_be_clickable((By.XPATH, SELECTOR_CONFIRM_PUBLISH_XPATH))
+                )
+            except Exception as primary_err:
+                logger.warning(
+                    f"Кнопка публикации не найдена основным селектором ({primary_err}). "
+                    f"Пробуем резервный хэш-селектор..."
+                )
+                confirm_btn = self.wait.until(
+                    EC.element_to_be_clickable((By.XPATH, SELECTOR_CONFIRM_PUBLISH_FALLBACK_XPATH))
+                )
+
             self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", confirm_btn)
             time.sleep(0.5)
             self.driver.execute_script("arguments[0].click();", confirm_btn)
@@ -1065,4 +1130,11 @@ class ShafaPoster:
 
 
     def close(self):
-        self.driver.quit()
+        """Аккуратно закрывает только собственный экземпляр драйвера браузера."""
+        if getattr(self, "driver", None) is not None:
+            try:
+                self.driver.quit()
+            except Exception as e:
+                logger.warning(f"Предупреждение при закрытии драйвера браузера: {e}")
+            finally:
+                self.driver = None

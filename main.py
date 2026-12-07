@@ -75,6 +75,8 @@ class ShafaApp(ctk.CTk):
         # Переменные управления
         self.is_running = False
         self.should_stop = False
+        self.active_poster = None
+        self.protocol("WM_DELETE_WINDOW", self.on_app_closing)
 
         # --- ВКЛАДКИ ПРИЛОЖЕНИЯ ---
         self.tabview = ctk.CTkTabview(self)
@@ -108,6 +110,29 @@ class ShafaApp(ctk.CTk):
         formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
         handler.setFormatter(formatter)
         logger.addHandler(handler)
+
+    def _cleanup_closed_poster(self):
+        """Освобождает прошлый экземпляр драйвера, если его окно уже было закрыто пользователем."""
+        if self.active_poster is None:
+            return
+        if getattr(self.active_poster, "driver", None) is None:
+            self.active_poster = None
+            return
+        try:
+            handles = self.active_poster.driver.window_handles
+            if not handles:
+                self.active_poster.close()
+                self.active_poster = None
+        except Exception:
+            self.active_poster.close()
+            self.active_poster = None
+
+    def on_app_closing(self):
+        """Корректно закрывает собственный экземпляр драйвера при выходе из приложения."""
+        if self.active_poster is not None:
+            self.active_poster.close()
+            self.active_poster = None
+        self.destroy()
 
     # =========================================================================
     # ВКЛАДКА 1: ПОШТУЧНЫЙ ПАРСИНГ ПО ССЫЛКАМ
@@ -440,6 +465,7 @@ class ShafaApp(ctk.CTk):
         poster = None
         prevent_sleep()
         try:
+            self._cleanup_closed_poster()
             poster = ShafaPoster(use_secondary_monitor=False, hidden_mode=hidden_mode)
             if not poster.is_authorized():
                 poster.reveal_window()
@@ -653,6 +679,7 @@ class ShafaApp(ctk.CTk):
             use_secondary = self.secondary_monitor_var.get()
             hidden = self.sync_scan_hidden_var.get()
             
+            self._cleanup_closed_poster()
             poster = ShafaPoster(use_secondary_monitor=use_secondary, hidden_mode=hidden)
             scanned = self.profile_scanner.scan_profile_items(
                 username,
@@ -701,6 +728,7 @@ class ShafaApp(ctk.CTk):
     def _run_reconciliation_thread(self, username: str):
         poster = None
         try:
+            self._cleanup_closed_poster()
             poster = ShafaPoster(use_secondary_monitor=False, hidden_mode=True)
             if not poster.is_authorized():
                 poster.reveal_window()
@@ -744,9 +772,12 @@ class ShafaApp(ctk.CTk):
         # Парсим размер порции
         batch_choice = self.batch_size_combo.get()
         batch_limit = None
-        if "10" in batch_choice: batch_limit = 10
-        elif "20" in batch_choice: batch_limit = 20
-        elif "50" in batch_choice: batch_limit = 50
+        if "10" in batch_choice:
+            batch_limit = 10
+        elif "20" in batch_choice:
+            batch_limit = 20
+        elif "50" in batch_choice:
+            batch_limit = 50
 
         self.is_running = True
         self.should_stop = False
@@ -759,7 +790,6 @@ class ShafaApp(ctk.CTk):
             args=(
                 username,
                 batch_limit,
-                self.deactivate_var.get(),
                 self.sync_autopublish_var.get(),
                 self.secondary_monitor_var.get(),
                 self.sync_hidden_var.get()
@@ -767,7 +797,7 @@ class ShafaApp(ctk.CTk):
             daemon=True
         ).start()
 
-    def _run_migration_thread(self, username, batch_limit, deactivate_flag, autopublish_flag, use_secondary_flag, hidden_flag):
+    def _run_migration_thread(self, username, batch_limit, autopublish_flag, use_secondary_flag, hidden_flag):
         logger.info(f"=== ЗАПУСК МИГРАЦИИ ПРОФИЛЯ '{username}' ===")
         prevent_sleep()
         prepare_image_folder(SAVE_FOLDER)
@@ -781,7 +811,9 @@ class ShafaApp(ctk.CTk):
         poster = None
         parser = None
         try:
+            self._cleanup_closed_poster()
             poster = ShafaPoster(use_secondary_monitor=use_secondary_flag, hidden_mode=hidden_flag)
+            self.active_poster = poster
             parser = ShafaParser()
 
             # Проверка логина
@@ -808,26 +840,47 @@ class ShafaApp(ctk.CTk):
                 try:
                     product_data = parser.parse_item(url, fallback_driver=poster.driver)
                     processed_images = prepare_images_for_upload(product_data.downloaded_images, CROPPED_FOLDER)
-                    new_url = poster.publish(product_data, processed_images, deactivate_flag, autopublish_flag)
-
-                    # Извлекаем my_item_id из URL вида /217094977-futbolka-polo... или /p/217094977
-                    my_item_id = None
-                    if new_url:
-                        _id_match = re.search(r'/(\d+)-[a-zA-Z0-9_-]+', new_url) or re.search(r'/p/(\d+)', new_url)
-                        if _id_match:
-                            my_item_id = _id_match.group(1)
-
-                    # Атомарная фиксация статуса и связки в базе
-                    self.profile_store.mark_item_status(
-                        username, item_id, "published",
-                        my_item_url=new_url,
-                        my_item_id=my_item_id
+                    new_url = poster.publish(
+                        product_data,
+                        processed_images,
+                        deactivate_original=False,
+                        auto_publish=autopublish_flag
                     )
-                    if my_item_id:
-                        logger.info(f"🔗 Связка зафиксирована: донор #{item_id} → мой товар #{my_item_id} ({new_url})")
-                    success += 1
-                    processed += 1
-                    logger.info(f"✅ Товар #{item_id} успешно перенесен!")
+
+                    if autopublish_flag and not new_url:
+                        error_reason = "Публикация не подтверждена: Shafa не вернула URL нового товара"
+                        logger.error(f"❌ Товар #{item_id} помечен как failed: {error_reason}")
+                        self.profile_store.mark_item_status(
+                            username,
+                            item_id,
+                            "failed",
+                            error=error_reason
+                        )
+                        failed += 1
+                        processed += 1
+                    else:
+                        # Извлекаем my_item_id из URL вида /217094977-futbolka-polo... или /p/217094977
+                        my_item_id = None
+                        if new_url:
+                            id_match = re.search(r'/(\d+)-[a-zA-Z0-9_-]+', new_url)
+                            if not id_match:
+                                id_match = re.search(r'/p/(\d+)', new_url)
+                            if id_match:
+                                my_item_id = id_match.group(1)
+
+                        # Атомарная фиксация статуса и связки в базе
+                        self.profile_store.mark_item_status(
+                            username,
+                            item_id,
+                            "published",
+                            my_item_url=new_url,
+                            my_item_id=my_item_id
+                        )
+                        if my_item_id:
+                            logger.info(f"🔗 Связка зафиксирована: донор #{item_id} → мой товар #{my_item_id} ({new_url})")
+                        success += 1
+                        processed += 1
+                        logger.info(f"✅ Товар #{item_id} успешно перенесен!")
 
                 except Exception as e:
                     logger.error(f"❌ Ошибка переноса товара #{item_id}: {e}", exc_info=True)
@@ -835,8 +888,12 @@ class ShafaApp(ctk.CTk):
                     failed += 1
                     processed += 1
 
+                if total > 0:
+                    progress_val = processed / total
+                else:
+                    progress_val = 0
                 self.after(0, lambda u=username: self.update_profile_stats_display(u))
-                self.after(0, lambda p=processed, t=total: self.sync_progress_bar.set(p / t if t > 0 else 0))
+                self.after(0, lambda val=progress_val: self.sync_progress_bar.set(val))
 
             if poster and hidden_flag:
                 poster.reveal_window(use_secondary_monitor=use_secondary_flag)
@@ -868,16 +925,25 @@ class ShafaApp(ctk.CTk):
     def request_login_dialog(self) -> bool:
         login_event = threading.Event()
         result = {"agreed": False}
+        dialog = None
+
+        def _destroy_dialog():
+            if dialog is not None:
+                try:
+                    if dialog.winfo_exists():
+                        dialog.destroy()
+                except (RuntimeError, tk.TclError):
+                    pass
 
         def on_continue():
             result["agreed"] = True
             login_event.set()
-            dialog.destroy()
+            _destroy_dialog()
 
         def on_cancel():
             result["agreed"] = False
             login_event.set()
-            dialog.destroy()
+            _destroy_dialog()
 
         def show_dialog():
             nonlocal dialog
@@ -886,6 +952,7 @@ class ShafaApp(ctk.CTk):
             dialog.geometry("460x220")
             dialog.resizable(False, False)
             dialog.attributes("-topmost", True)
+            dialog.protocol("WM_DELETE_WINDOW", on_cancel)
             dialog.grab_set()
 
             label = ctk.CTkLabel(
@@ -908,8 +975,11 @@ class ShafaApp(ctk.CTk):
             btn_stop = ctk.CTkButton(btn_frame, text="❌ Отмена", command=on_cancel, fg_color="#d32f2f", hover_color="#c2185b")
             btn_stop.pack(side="left", padx=10)
 
-        dialog = None
-        self.after(0, show_dialog)
+        try:
+            self.after(0, show_dialog)
+        except (RuntimeError, tk.TclError):
+            return False
+
         login_event.wait()
         return result["agreed"]
 
@@ -966,7 +1036,9 @@ class ShafaApp(ctk.CTk):
         poster = None
         parser = None
         try:
+            self._cleanup_closed_poster()
             poster = ShafaPoster(use_secondary_monitor=use_secondary_flag, hidden_mode=hidden_flag)
+            self.active_poster = poster
             parser = ShafaParser()
 
             # Проверка логина
@@ -1001,7 +1073,9 @@ class ShafaApp(ctk.CTk):
 
                 try:
                     processed_images = prepare_images_for_upload(product_data.downloaded_images, CROPPED_FOLDER)
-                    poster.publish(product_data, processed_images, deactivate_flag, autopublish_flag)
+                    new_url = poster.publish(product_data, processed_images, deactivate_flag, autopublish_flag)
+                    if autopublish_flag and not new_url:
+                        raise RuntimeError("Публикация не подтверждена: Shafa не вернула URL нового товара")
                     
                     time_spent = round(time.perf_counter() - start_time, 2)
                     total_time += time_spent

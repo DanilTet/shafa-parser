@@ -1,11 +1,16 @@
 import os
 import json
 import re
+import time
 from datetime import datetime
-from src.config import SYNC_PROFILES_DIR
-from src.dictionaries import RESERVE_STATUS_WORDS
+from src.config import SAVE_PROFILE_MAX_RETRIES, SAVE_PROFILE_RETRY_DELAY, SYNC_PROFILES_DIR
 from src.utils.logger import logger
-from src.sync.matching_utils import is_relisted_match, normalize_slug, normalize_title
+from src.sync.matching_utils import (
+    is_relisted_match,
+    is_valid_item_title,
+    normalize_slug,
+    normalize_title,
+)
 
 class ProfileStore:
     def __init__(self):
@@ -48,23 +53,47 @@ class ProfileStore:
             logger.error(f"Ошибка чтения базы профиля {filepath}: {e}")
             return {}
 
+    def _fallback_title_from_url(self, url: str) -> str:
+        """Извлекает читаемый заголовок из слага URL, если исходный заголовок пуст или является плашкой."""
+        if not url:
+            return ""
+        match = re.search(r'/\d+-([a-zA-Z0-9_-]+)', str(url))
+        if match:
+            return match.group(1).replace("-", " ").strip()
+        return ""
+
     def save_profile(self, username_or_url: str, data: dict):
-        """Атомарно сохраняет базу товаров на диск."""
+        """Атомарно сохраняет базу товаров на диск через os.replace с повторами при блокировке в Windows."""
         filepath = self.get_profile_path(username_or_url)
         temp_filepath = filepath + ".tmp"
         try:
             with open(temp_filepath, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
-            # Атомарная замена файла
-            if os.path.exists(filepath):
-                os.remove(filepath)
-            os.rename(temp_filepath, filepath)
+
+            replaced = False
+            last_error = None
+            for attempt in range(1, SAVE_PROFILE_MAX_RETRIES + 1):
+                try:
+                    os.replace(temp_filepath, filepath)
+                    replaced = True
+                    break
+                except PermissionError as err:
+                    last_error = err
+                    if attempt < SAVE_PROFILE_MAX_RETRIES:
+                        logger.warning(
+                            f"Файл базы профиля {filepath} временно заблокирован "
+                            f"(попытка {attempt}/{SAVE_PROFILE_MAX_RETRIES}), повтор..."
+                        )
+                        time.sleep(SAVE_PROFILE_RETRY_DELAY)
+
+            if not replaced and last_error is not None:
+                raise last_error
         except Exception as e:
             logger.error(f"Ошибка сохранения базы профиля {filepath}: {e}")
             if os.path.exists(temp_filepath):
                 try:
                     os.remove(temp_filepath)
-                except:
+                except OSError:
                     pass
 
     def upsert_scanned_items(self, username_or_url: str, scanned_items: list[dict]) -> tuple[int, int]:
@@ -106,8 +135,9 @@ class ProfileStore:
                     relinked_entry = profile_data.pop(matched_old_id)
                     relinked_entry["item_id"] = item_id
                     relinked_entry["url"] = item.get("url", relinked_entry.get("url", ""))
-                    if item.get("title") and item["title"].lower() not in RESERVE_STATUS_WORDS:
-                        relinked_entry["title"] = item["title"]
+                    candidate_title = item.get("title", "")
+                    if is_valid_item_title(candidate_title):
+                        relinked_entry["title"] = candidate_title.strip()
                     if item.get("price"):
                         relinked_entry["price"] = str(item["price"])
                     relinked_entry["donor_state"] = "active"
@@ -120,10 +150,16 @@ class ProfileStore:
                     )
                 else:
                     # Настоящий новый товар донора
+                    raw_title = item.get("title", "")
+                    if is_valid_item_title(raw_title):
+                        clean_title = raw_title.strip()
+                    else:
+                        clean_title = self._fallback_title_from_url(item.get("url", ""))
+
                     profile_data[item_id] = {
                         "item_id": item_id,
                         "url": item.get("url", ""),
-                        "title": item.get("title", ""),
+                        "title": clean_title,
                         "price": str(item.get("price", "")),
                         "status": "pending",  # pending | published | skipped | failed
                         "donor_state": "active",  # active | sold_or_deleted
@@ -135,12 +171,19 @@ class ProfileStore:
                     }
                     new_count += 1
             else:
-                # Обновляем актуальную ссылку/цену/название, сохраняя существующий статус
-                profile_data[item_id]["url"] = item.get("url", profile_data[item_id]["url"])
-                if item.get("title"):
-                    profile_data[item_id]["title"] = item["title"]
-                if item.get("price"):
-                    profile_data[item_id]["price"] = str(item["price"])
+                # Обновляем актуальную ссылку/цену/название, не затирая валидный заголовок плашкой или пустотой
+                new_url = item.get("url")
+                if new_url:
+                    profile_data[item_id]["url"] = new_url
+
+                new_title = item.get("title", "")
+                if is_valid_item_title(new_title):
+                    profile_data[item_id]["title"] = new_title.strip()
+
+                new_price = item.get("price")
+                if new_price is not None and str(new_price).strip() != "":
+                    profile_data[item_id]["price"] = str(new_price).strip()
+
                 profile_data[item_id]["donor_state"] = "active"
 
         self.save_profile(username, profile_data)
@@ -217,8 +260,8 @@ class ProfileStore:
             entry["item_id"] = new_id
             entry["url"] = new_item_data.get("url", entry.get("url", ""))
             new_title = new_item_data.get("title", "")
-            if new_title and new_title.lower() not in RESERVE_STATUS_WORDS:
-                entry["title"] = new_title
+            if is_valid_item_title(new_title):
+                entry["title"] = new_title.strip()
             entry["donor_state"] = "active"
             profile_data[new_id] = entry
             self.save_profile(username, profile_data)

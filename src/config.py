@@ -170,8 +170,19 @@ SELECTOR_DROPDOWN_MENU_CSS = "div[class*='menu']"
 SELECTOR_CHAR_LABELS_XPATH = "//form//section//li/div/p[1]"
 SELECTOR_KEYWORDS_INPUT_XPATH = "//div[text()='Введіть ключові слова']/following-sibling::div//input"
 
+# Повторные попытки атомарного сохранения JSON на Windows
+SAVE_PROFILE_MAX_RETRIES = 3
+SAVE_PROFILE_RETRY_DELAY = 0.15
+
 # Подтверждение публикации и деактивация
-SELECTOR_CONFIRM_PUBLISH_XPATH = "//button[@class='vFhB6y vOHxES aVcdmD' and text()='Додати річ']"
+SELECTOR_CONFIRM_PUBLISH_XPATH = (
+    "//form//button[@type='submit' and ("
+    "contains(normalize-space(.), 'Додати річ') or "
+    "contains(normalize-space(.), 'Добавить вещь')"
+    ")] | "
+    "//button[normalize-space(.)='Додати річ' or normalize-space(.)='Добавить вещь']"
+)
+SELECTOR_CONFIRM_PUBLISH_FALLBACK_XPATH = "//button[@class='vFhB6y vOHxES aVcdmD' and text()='Додати річ']"
 SELECTOR_NO_ADS_XPATH = (
     "//a[contains(@href, '/thanks')] | "
     "//a[contains(normalize-space(.), 'без реклами') or contains(normalize-space(.), 'без рекламы')] | "

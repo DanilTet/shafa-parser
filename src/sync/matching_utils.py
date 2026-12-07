@@ -11,7 +11,34 @@ from src.config import (
     RELIST_SLUG_OVERLAP_THRESHOLD,
     RELIST_TITLE_WORDS_THRESHOLD,
 )
-from src.dictionaries import GARMENT_TYPES, LETTER_SIZES, STOP_WORDS
+from src.dictionaries import GARMENT_TYPES, LETTER_SIZES, SHAFA_SERVICE_BADGE_WORDS, STOP_WORDS
+
+
+def is_valid_item_title(title: str) -> bool:
+    """
+    Проверяет, что заголовок товара не пустой и не является
+    служебной плашкой Шафы ('РЕЗЕРВ', 'ПРОДАНО', 'Заповнено на 96%' и т.п.).
+    """
+    if not title:
+        return False
+    if not isinstance(title, str):
+        return False
+
+    cleaned = title.strip()
+    if not cleaned:
+        return False
+
+    lower_val = cleaned.lower()
+    if lower_val in SHAFA_SERVICE_BADGE_WORDS:
+        return False
+    if lower_val == "топ":
+        return False
+    if lower_val.startswith("заповнено"):
+        return False
+    if re.fullmatch(r"-?\d+\s*%", lower_val):
+        return False
+
+    return True
 
 
 def detect_garment_type(text: str) -> str | None:

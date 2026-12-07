@@ -12,6 +12,7 @@ from src.config import (
     SHAFA_MEMBER_URL_TEMPLATE,
     SHAFA_MY_CLOTHES_URL,
 )
+from src.dictionaries import SHAFA_SERVICE_BADGE_WORDS
 from src.utils.logger import logger
 
 class ProfileScanner:
@@ -28,6 +29,93 @@ class ProfileScanner:
         clean = re.sub(r'[^a-zA-Z0-9_\-\.]', '', raw).lower()
         return clean
 
+    @staticmethod
+    def extract_price_digits(raw_text: str) -> str:
+        """Извлекает числовое значение цены из строки карточки (например '1 250 грн' -> '1250')."""
+        if not raw_text:
+            return ""
+        text = str(raw_text).strip()
+        if not text:
+            return ""
+
+        currency_match = re.search(r'(\d[\d\s]*)\s*(?:грн|₴|uah|\$|€)', text, flags=re.IGNORECASE)
+        if currency_match:
+            digits = re.sub(r'\s+', '', currency_match.group(1))
+            return digits
+
+        if re.fullmatch(r'\d[\d\s]*', text):
+            digits = re.sub(r'\s+', '', text)
+            return digits
+
+        return ""
+
+    @staticmethod
+    def is_noise_or_badge_line(line: str) -> bool:
+        """Определяет, является ли строка карточки служебной плашкой, ценой, размером или счётчиком."""
+        if not line:
+            return True
+        cleaned = str(line).strip()
+        if len(cleaned) < 2:
+            return True
+
+        lower_val = cleaned.lower()
+        if lower_val in SHAFA_SERVICE_BADGE_WORDS:
+            return True
+        if lower_val == "топ":
+            return True
+        if lower_val.startswith("заповнено"):
+            return True
+        if re.fullmatch(r'-?\d+\s*%', lower_val):
+            return True
+        if re.fullmatch(r'\d+', lower_val):
+            return True
+        if re.fullmatch(r'\d[\d\s.,]*\s*(?:грн|uah|₴|\$|€)\.?', lower_val, flags=re.IGNORECASE):
+            return True
+        if re.fullmatch(r'[a-zA-Zа-яА-ЯіІїЇєЄґҐ0-9\-\.]+\s*(?:/\s*[a-zA-Zа-яА-ЯіІїЇєЄґҐ0-9\-\.]+)+', cleaned):
+            return True
+
+        return False
+
+    @classmethod
+    def sanitize_scanned_item(cls, raw_item: dict) -> dict:
+        """Очищает заголовок от служебных плашек ('РЕЗЕРВ' и др.) и нормализует цену карточки."""
+        cleaned_item = dict(raw_item)
+        url = str(cleaned_item.get("url", ""))
+        slug = str(cleaned_item.get("slug", ""))
+
+        if not slug and url:
+            slug_match = re.search(r'/\d+-([a-zA-Z0-9_-]+)', url)
+            if slug_match:
+                slug = slug_match.group(1)
+                cleaned_item["slug"] = slug
+
+        raw_price = str(cleaned_item.get("price", "") or "")
+        raw_title = str(cleaned_item.get("title", "") or "")
+
+        price_digits = cls.extract_price_digits(raw_price)
+        if not price_digits and raw_title:
+            price_digits = cls.extract_price_digits(raw_title)
+        cleaned_item["price"] = price_digits
+
+        chosen_title = ""
+        if raw_title:
+            lines = raw_title.split("\n")
+            for raw_line in lines:
+                candidate = raw_line.strip()
+                if not candidate:
+                    continue
+                if cls.is_noise_or_badge_line(candidate):
+                    continue
+                if len(candidate) > len(chosen_title):
+                    chosen_title = candidate
+
+        if not chosen_title:
+            if slug:
+                chosen_title = slug.replace("-", " ")
+
+        cleaned_item["title"] = chosen_title
+        return cleaned_item
+
     def scan_profile_items(self, url_or_username: str, driver, progress_callback=None) -> list[dict]:
         """
         Сверхбыстро сканирует все 100% активных объявлений из каталога продавца.
@@ -42,6 +130,7 @@ class ProfileScanner:
         driver.switch_to.window(driver.window_handles[-1])
 
         all_items = []
+        badge_words_list = list(SHAFA_SERVICE_BADGE_WORDS)
         try:
             url = SHAFA_MEMBER_URL_TEMPLATE.format(username=username)
             logger.info(f"Загрузка каталога: {url}")
@@ -62,31 +151,116 @@ class ProfileScanner:
                 pass
 
             js_extract = r"""
-            const results = [];
-            const seen = new Set();
+            const badgeWords = new Set((arguments[0] || []).map(w => String(w).toLowerCase()));
+            badgeWords.add('топ');
+
+            const grouped = new Map();
             const links = document.querySelectorAll('a');
-            
+
             for (const a of links) {
                 const href = a.href;
                 if (!href || href.includes('/member/') || href.includes('/help/') || href.includes('/about')) continue;
-                
+
                 const match = href.match(/\/(\d+)-([a-zA-Z0-9_-]+)/);
                 if (match) {
                     const id = match[1];
                     const slug = match[2];
-                    if (!seen.has(id)) {
-                        seen.add(id);
-                        const title = a.innerText.trim().split('\n')[0] || slug.replace(/-/g, ' ');
-                        results.push({ item_id: id, url: href, slug: slug, title: title, price: "" });
+                    if (!grouped.has(id)) {
+                        grouped.set(id, { id: id, url: href, slug: slug, anchors: [] });
+                    }
+                    grouped.get(id).anchors.push(a);
+                }
+            }
+
+            function findCardContainer(anchor, itemId) {
+                let current = anchor;
+                for (let depth = 0; depth < 4; depth++) {
+                    const parent = current.parentElement;
+                    if (!parent) break;
+                    const innerLinks = parent.querySelectorAll('a');
+                    let hasOtherProduct = false;
+                    for (const link of innerLinks) {
+                        const m = (link.href || '').match(/\/(\d+)-[a-zA-Z0-9_-]+/);
+                        if (m && m[1] !== itemId) {
+                            hasOtherProduct = true;
+                            break;
+                        }
+                    }
+                    if (hasOtherProduct) break;
+                    current = parent;
+                }
+                return current;
+            }
+
+            function isNoiseLine(line) {
+                const s = line.trim();
+                if (s.length < 2) return true;
+                const low = s.toLowerCase();
+                if (badgeWords.has(low)) return true;
+                if (low.startsWith('заповнено')) return true;
+                if (/^-?\d+\s*%$/.test(low)) return true;
+                if (/^\d+$/.test(low)) return true;
+                if (/^\d[\d\s.,]*\s*(?:грн|uah|₴|\$|€)\.?$/i.test(low)) return true;
+                if (/^[a-zA-Zа-яА-ЯіІїЇєЄґҐ0-9\-\.]+\s*(?:\/\s*[a-zA-Zа-яА-ЯіІїЇєЄґҐ0-9\-\.]+)+$/.test(s)) return true;
+                return false;
+            }
+
+            const results = [];
+            for (const entry of grouped.values()) {
+                const card = findCardContainer(entry.anchors[0], entry.id);
+
+                let price = '';
+                const priceNodes = card.querySelectorAll('p, span, div, strong, b');
+                for (const node of priceNodes) {
+                    if (node.children && node.children.length > 0) continue;
+                    const txt = (node.innerText || '').trim();
+                    const pm = txt.match(/^(\d[\d\s]*)\s*(?:грн|₴|uah)\.?$/i);
+                    if (pm) {
+                        const tag = node.tagName.toLowerCase();
+                        const style = window.getComputedStyle(node);
+                        if (tag !== 's' && tag !== 'del' && !(style.textDecorationLine || '').includes('line-through')) {
+                            price = pm[1].replace(/\s+/g, '');
+                            break;
+                        }
                     }
                 }
+                if (!price) {
+                    const fallbackPm = (card.innerText || '').match(/(\d[\d\s]*)\s*(?:грн|₴|uah)/i);
+                    if (fallbackPm) {
+                        price = fallbackPm[1].replace(/\s+/g, '');
+                    }
+                }
+
+                let bestTitle = '';
+                for (const a of entry.anchors) {
+                    const lines = (a.innerText || '').split('\n');
+                    for (const rawLine of lines) {
+                        const line = rawLine.trim();
+                        if (!isNoiseLine(line) && line.length > bestTitle.length) {
+                            bestTitle = line;
+                        }
+                    }
+                }
+                if (!bestTitle) {
+                    bestTitle = entry.slug.replace(/-/g, ' ');
+                }
+
+                results.push({
+                    item_id: entry.id,
+                    url: entry.url,
+                    slug: entry.slug,
+                    title: bestTitle,
+                    price: price
+                });
             }
             return results;
             """
 
+            last_count = 0
+
             # Ожидаем появления первых товаров на странице
             for _ in range(PROFILE_INITIAL_LOAD_SECONDS):
-                items = driver.execute_script(js_extract)
+                items = driver.execute_script(js_extract, badge_words_list)
                 if items and len(items) > 0:
                     all_items = items
                     last_count = len(items)
@@ -101,9 +275,11 @@ class ProfileScanner:
                 driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
                 time.sleep(PAUSE_SCROLL_DONOR)
 
-                items = driver.execute_script(js_extract)
-                count = len(items) if items else 0
-                all_items = items if items else all_items
+                items = driver.execute_script(js_extract, badge_words_list)
+                count = 0
+                if items:
+                    count = len(items)
+                    all_items = items
 
                 if progress_callback:
                     progress_callback(count, step)
@@ -123,18 +299,24 @@ class ProfileScanner:
                     if consecutive_no_new >= PROFILE_MAX_NO_NEW_SCROLLS:
                         break
                 else:
-                    # Если товары еще не появились, продолжаем ждать
+                    consecutive_no_new += 1
+                    if consecutive_no_new >= PROFILE_MAX_NO_NEW_SCROLLS:
+                        break
                     time.sleep(0.5)
 
         finally:
             try:
                 driver.close()
-            except:
+            except Exception:
                 pass
             driver.switch_to.window(current_tab)
 
-        logger.info(f"✅ Полное сканирование завершено: успешно найдено {len(all_items)} товаров продавца '{username}'.")
-        return all_items
+        sanitized_items = []
+        for raw_item in all_items:
+            sanitized_items.append(self.sanitize_scanned_item(raw_item))
+
+        logger.info(f"✅ Полное сканирование завершено: успешно найдено {len(sanitized_items)} товаров продавца '{username}'.")
+        return sanitized_items
 
     def scan_target_account_listings(self, driver) -> list[dict]:
         """
