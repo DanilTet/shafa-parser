@@ -1,9 +1,7 @@
 import time
 import re
 from selenium import webdriver
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
-from webdriver_manager.chrome import ChromeDriverManager
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -47,14 +45,14 @@ class ShafaPoster:
             options.add_argument("--start-maximized")
         
         try:
-            self.driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+            self.driver = webdriver.Chrome(options=options)
         except Exception as e:
             if "DevToolsActivePort" in str(e) or "crashed" in str(e):
                 logger.warning("⚠️ Обнаружен конфликт или зависший процесс Chrome. Выполняется очистка и повторный запуск...")
                 import subprocess
                 subprocess.run("taskkill /F /IM chrome.exe /IM chromedriver.exe", shell=True, capture_output=True)
                 time.sleep(1.5)
-                self.driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+                self.driver = webdriver.Chrome(options=options)
             else:
                 raise
 
@@ -1066,4 +1064,4 @@ class ShafaPoster:
 
 
     def close(self):
-        self.driver.quit()
+        self.driver.quit()

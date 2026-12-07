@@ -1,18 +1,11 @@
 import difflib
-import time
 import re
-from datetime import datetime
 from src.sync.profile_store import ProfileStore
 from src.scraper.profile_scanner import ProfileScanner
 from src.utils.logger import logger
 from src.sync.matching_utils import (
-    GARMENT_TYPES,
     STOP_WORDS,
     detect_garment_type,
-    extract_item_sizes,
-    check_price_proximity,
-    normalize_slug,
-    normalize_title,
     is_relisted_match
 )
 

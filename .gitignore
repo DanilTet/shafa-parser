@@ -1,13 +1,11 @@
 __pycache__/
 *.pyc
+.pytest_cache/
 venv/
 env/
 data/
 img/
 img_cropped/
-*.json
-*.txt
-!requirements.txt
 thing-info.txt
 thing-info.json
 .DS_Store

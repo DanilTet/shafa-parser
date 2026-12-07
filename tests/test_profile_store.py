@@ -2,7 +2,6 @@
 Unit-тесты для ProfileStore — фокус на mark_item_status с my_item_id.
 """
 import pytest
-from datetime import datetime
 from src.sync.profile_store import ProfileStore
 
 

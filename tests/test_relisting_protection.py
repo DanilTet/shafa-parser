@@ -12,8 +12,6 @@ import pytest
 from unittest.mock import MagicMock
 from src.sync.matching_utils import (
     extract_item_sizes,
-    check_price_proximity,
-    detect_garment_type,
     is_relisted_match
 )
 from src.sync.profile_store import ProfileStore

@@ -1,7 +1,5 @@
-import pytest
 from src.publisher.category_matcher import (
     detect_gender_profile,
-    get_category_synonyms,
     score_category_candidate,
 )
 

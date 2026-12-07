@@ -2,12 +2,11 @@ import threading
 import logging
 import time
 import re
-import os
 import webbrowser
+import tkinter as tk
 import tkinter.messagebox as messagebox
 import customtkinter as ctk
 
-from selenium.webdriver.common.by import By
 from src.config import SAVE_FOLDER, CROPPED_FOLDER, INFO_TXT_PATH, INFO_JSON_PATH
 from src.utils.file_utils import prepare_image_folder, save_product_to_txt, save_product_to_json
 from src.utils.image_utils import prepare_images_for_upload
@@ -19,19 +18,38 @@ from src.publisher.poster import ShafaPoster
 from src.utils.display_utils import prevent_sleep, allow_sleep
 from src.utils.logger import logger
 
+GUI_LOG_MAX_LINES = 500
+
+
 class TextboxHandler(logging.Handler):
-    def __init__(self, textbox):
+    def __init__(self, textbox, max_lines: int = GUI_LOG_MAX_LINES):
         super().__init__()
         self.textbox = textbox
+        self.max_lines = max_lines
 
     def emit(self, record):
         msg = self.format(record)
+
         def append():
+            if not self.textbox.winfo_exists():
+                return
+
             self.textbox.configure(state="normal")
             self.textbox.insert("end", msg + "\n")
+
+            end_index = self.textbox.index("end-1c")
+            current_lines = int(end_index.split(".")[0]) - 1
+            if current_lines > self.max_lines:
+                excess_lines = current_lines - self.max_lines
+                self.textbox.delete("1.0", f"{excess_lines + 1}.0")
+
             self.textbox.see("end")
             self.textbox.configure(state="disabled")
-        self.textbox.after(0, append)
+
+        try:
+            self.textbox.after(0, append)
+        except (RuntimeError, tk.TclError):
+            pass
 
 class ShafaApp(ctk.CTk):
     def __init__(self):
