@@ -10,21 +10,21 @@ import customtkinter as ctk
 from src.config import (
     CROPPED_FOLDER,
     GUI_LOG_MAX_LINES,
-    INFO_JSON_PATH,
-    INFO_TXT_PATH,
     SAVE_FOLDER,
 )
 from src.dictionaries import UI_PLACEHOLDER_TITLES
-from src.utils.file_utils import prepare_image_folder, save_product_to_txt, save_product_to_json
+from src.utils.file_utils import prepare_image_folder
 from src.utils.image_utils import prepare_images_for_upload
 from src.browser.manager import BrowserManager
 from src.scraper.parser import ShafaParser
 from src.scraper.profile_scanner import ProfileScanner
+from src.sync.pipeline_runner import PipelineRunner
 from src.sync.profile_store import ProfileStore
 from src.sync.sold_checker import SoldChecker
 from src.publisher.poster import ShafaPoster
 from src.utils.display_utils import prevent_sleep, allow_sleep
 from src.utils.logger import logger
+from src.utils.state_manager import are_all_urls_completed, clear_state
 
 class TextboxHandler(logging.Handler):
     def __init__(self, textbox, max_lines: int = GUI_LOG_MAX_LINES):
@@ -198,6 +198,12 @@ class ShafaApp(ctk.CTk):
             state="disabled"
         )
         self.stop_button.pack(side="left", padx=10, pady=8)
+
+        self.reset_state_button = ctk.CTkButton(
+            self.control_frame, text="🧹 Сбросить прогресс", command=self.reset_manual_progress,
+            fg_color="#555555", hover_color="#333333", text_color="white"
+        )
+        self.reset_state_button.pack(side="left", padx=10, pady=8)
 
         # Статистика и Прогресс Бар
         self.stats_frame = ctk.CTkFrame(tab)
@@ -797,14 +803,7 @@ class ShafaApp(ctk.CTk):
         prevent_sleep()
         prepare_image_folder(SAVE_FOLDER)
 
-        pending_items = self.profile_store.get_items_by_status(username, status="pending", limit=batch_limit)
-        total = len(pending_items)
-        processed = 0
-        success = 0
-        failed = 0
-
         browser = None
-        poster = None
         parser = None
         try:
             self._cleanup_closed_browser()
@@ -817,92 +816,60 @@ class ShafaApp(ctk.CTk):
             )
             parser = ShafaParser()
 
-            # Проверка логина
-            if not browser.is_authorized():
-                if hidden_flag:
-                    browser.reveal_window(use_secondary_monitor=use_secondary_flag)
-                user_agreed = self.request_login_dialog()
-                if not user_agreed or not browser.is_authorized():
-                    logger.error("Авторизация не подтверждена. Миграция остановлена.")
-                    return
+            runner = PipelineRunner(
+                browser=browser,
+                poster=poster,
+                parser=parser,
+                profile_store=self.profile_store,
+                prepare_images_fn=prepare_images_for_upload,
+                cropped_folder=CROPPED_FOLDER,
+            )
 
-            for item in pending_items:
-                if self.should_stop:
-                    logger.info(f"Миграция профиля '{username}' мягко остановлена пользователем.")
-                    break
+            def on_item_start(item, index_num, total_count):
+                raw_title = item.get("title")
+                if raw_title:
+                    short_title = str(raw_title)[:50]
+                else:
+                    short_title = str(item.get("item_id", ""))
+                self.after(
+                    0,
+                    lambda idx=index_num, tot=total_count, t=short_title: self.sync_status_label.configure(
+                        text=f"⏳ Выставление ({idx}/{tot}): {t}..."
+                    ),
+                )
 
-                item_id = item["item_id"]
-                url = item["url"]
-                logger.info(f"\n--- ПЕРЕНОС ТОВАРА #{item_id}: {url} ---")
-                self.after(0, lambda t=item.get('title', item_id): self.sync_status_label.configure(
-                    text=f"⏳ Выставление ({processed + 1}/{total}): {t[:50]}..."
-                ))
-
-                try:
-                    product_data = parser.parse_item(url, fallback_driver=browser.driver)
-                    processed_images = prepare_images_for_upload(product_data.downloaded_images, CROPPED_FOLDER)
-                    new_url = poster.publish(
-                        product_data,
-                        processed_images,
-                        deactivate_original=False,
-                        auto_publish=autopublish_flag
-                    )
-
-                    if autopublish_flag and not new_url:
-                        error_reason = "Публикация не подтверждена: Shafa не вернула URL нового товара"
-                        logger.error(f"❌ Товар #{item_id} помечен как failed: {error_reason}")
-                        self.profile_store.mark_item_status(
-                            username,
-                            item_id,
-                            "failed",
-                            error=error_reason
-                        )
-                        failed += 1
-                        processed += 1
-                    else:
-                        # Извлекаем my_item_id из URL вида /217094977-futbolka-polo... или /p/217094977
-                        my_item_id = None
-                        if new_url:
-                            id_match = re.search(r'/(\d+)-[a-zA-Z0-9_-]+', new_url)
-                            if not id_match:
-                                id_match = re.search(r'/p/(\d+)', new_url)
-                            if id_match:
-                                my_item_id = id_match.group(1)
-
-                        # Атомарная фиксация статуса и связки в базе
-                        self.profile_store.mark_item_status(
-                            username,
-                            item_id,
-                            "published",
-                            my_item_url=new_url,
-                            my_item_id=my_item_id
-                        )
-                        if my_item_id:
-                            logger.info(f"🔗 Связка зафиксирована: донор #{item_id} → мой товар #{my_item_id} ({new_url})")
-                        success += 1
-                        processed += 1
-                        logger.info(f"✅ Товар #{item_id} успешно перенесен!")
-
-                except Exception as e:
-                    logger.error(f"❌ Ошибка переноса товара #{item_id}: {e}", exc_info=True)
-                    self.profile_store.mark_item_status(username, item_id, "failed", error=str(e))
-                    failed += 1
-                    processed += 1
-
+            def on_progress(processed, total, success, failed, avg_time):
                 if total > 0:
                     progress_val = processed / total
                 else:
-                    progress_val = 0
+                    progress_val = 0.0
                 self.after(0, lambda u=username: self.update_profile_stats_display(u))
                 self.after(0, lambda val=progress_val: self.sync_progress_bar.set(val))
 
-            if browser and hidden_flag:
-                browser.reveal_window(use_secondary_monitor=use_secondary_flag)
+            summary = runner.run_profile_migration(
+                username=username,
+                batch_limit=batch_limit,
+                auto_publish=autopublish_flag,
+                use_secondary_monitor=use_secondary_flag,
+                hidden_mode=hidden_flag,
+                should_stop_fn=lambda: self.should_stop,
+                request_login_fn=self.request_login_dialog,
+                on_session_issue_fn=self.request_session_issue_dialog,
+                on_batch_pause_fn=self.request_batch_pause_dialog,
+                on_item_start_fn=on_item_start,
+                on_progress_fn=on_progress,
+            )
 
-            logger.info(f"\n=== МИГРАЦИЯ ПРОФИЛЯ '{username}' ЗАВЕРШЕНА (Успешно: {success}, Ошибок: {failed}) ===")
-            self.after(0, lambda: self.sync_status_label.configure(
-                text=f"✅ Готово! Успешно перенесено: {success}, Ошибок: {failed}"
-            ))
+            if summary.get("authorized", False):
+                succ = summary["success"]
+                fail = summary["failed"]
+                logger.info(f"\n=== МИГРАЦИЯ ПРОФИЛЯ '{username}' ЗАВЕРШЕНА (Успешно: {succ}, Ошибок: {fail}) ===")
+                self.after(
+                    0,
+                    lambda s=succ, f=fail: self.sync_status_label.configure(
+                        text=f"✅ Готово! Успешно перенесено: {s}, Ошибок: {f}"
+                    ),
+                )
 
         except Exception as e:
             logger.error(f"Критическая ошибка миграции: {e}", exc_info=True)
@@ -920,8 +887,13 @@ class ShafaApp(ctk.CTk):
     # ОБЩИЕ МЕТОДЫ И ПОШТУЧНЫЙ КОНВЕЙЕР
     # =========================================================================
     def update_stats_display(self, processed, total, success, failed, avg_time):
-        self.stats_label.configure(text=f"Всего: {processed}/{total} | Успешно: {success} | Ошибок: {failed} | Среднее время: {avg_time} сек.")
-        self.progress_bar.set(processed / total if total > 0 else 0)
+        self.stats_label.configure(
+            text=f"Всего: {processed}/{total} | Успешно: {success} | Ошибок: {failed} | Среднее время: {avg_time} сек."
+        )
+        if total > 0:
+            self.progress_bar.set(processed / total)
+        else:
+            self.progress_bar.set(0)
 
     def request_login_dialog(self) -> bool:
         login_event = threading.Event()
@@ -984,30 +956,213 @@ class ShafaApp(ctk.CTk):
         login_event.wait()
         return result["agreed"]
 
+    def request_session_issue_dialog(self, issue_type: str) -> bool:
+        """
+        Ставит рабочий поток на паузу при слёте авторизации или появлении капчи/блока.
+        Возвращает True (продолжить) или False (остановить конвейер).
+        """
+        if issue_type == "auth":
+            return self.request_login_dialog()
+
+        pause_event = threading.Event()
+        result = {"agreed": False}
+        dialog = None
+
+        def _destroy_dialog():
+            if dialog is not None:
+                try:
+                    if dialog.winfo_exists():
+                        dialog.destroy()
+                except (RuntimeError, tk.TclError):
+                    pass
+
+        def on_continue():
+            result["agreed"] = True
+            pause_event.set()
+            _destroy_dialog()
+
+        def on_stop():
+            result["agreed"] = False
+            pause_event.set()
+            _destroy_dialog()
+
+        def show_dialog():
+            nonlocal dialog
+            dialog = ctk.CTkToplevel(self)
+            dialog.title("Обнаружена капча / проверка на Shafa.ua")
+            dialog.geometry("480x240")
+            dialog.resizable(False, False)
+            dialog.attributes("-topmost", True)
+            dialog.protocol("WM_DELETE_WINDOW", on_stop)
+            dialog.grab_set()
+
+            label = ctk.CTkLabel(
+                dialog,
+                text="🛑 Обнаружена антибот-проверка (капча) или временное ограничение!\n\n"
+                     "Пройдите проверку в открытом окне браузера и убедитесь,\n"
+                     "что сайт открывается нормально, затем нажмите «Продолжить».",
+                font=("Arial", 13),
+                wraplength=440,
+                justify="center",
+            )
+            label.pack(pady=(20, 15), padx=20)
+
+            btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
+            btn_frame.pack(pady=10)
+
+            btn_ok = ctk.CTkButton(
+                btn_frame,
+                text="▶️ Продолжить",
+                command=on_continue,
+                fg_color="#2eb82e",
+                hover_color="#208020",
+            )
+            btn_ok.pack(side="left", padx=10)
+
+            btn_cancel = ctk.CTkButton(
+                btn_frame,
+                text="⏹️ Остановить",
+                command=on_stop,
+                fg_color="#d32f2f",
+                hover_color="#c2185b",
+            )
+            btn_cancel.pack(side="left", padx=10)
+
+        try:
+            self.after(0, show_dialog)
+        except (RuntimeError, tk.TclError):
+            return False
+
+        pause_event.wait()
+        return result["agreed"]
+
+    def request_batch_pause_dialog(self, processed: int, total: int, batch_size: int) -> bool:
+        """
+        Вызывает модальный диалог «Продолжить / Остановить» после заполнения пачки черновиков
+        при выключенной автопубликации (auto_publish=False).
+        """
+        batch_event = threading.Event()
+        result = {"continue": False}
+        dialog = None
+
+        def _destroy_dialog():
+            if dialog is not None:
+                try:
+                    if dialog.winfo_exists():
+                        dialog.destroy()
+                except (RuntimeError, tk.TclError):
+                    pass
+
+        def on_continue():
+            result["continue"] = True
+            batch_event.set()
+            _destroy_dialog()
+
+        def on_stop():
+            result["continue"] = False
+            batch_event.set()
+            _destroy_dialog()
+
+        def show_dialog():
+            nonlocal dialog
+            dialog = ctk.CTkToplevel(self)
+            dialog.title("Пачка черновиков готова")
+            dialog.geometry("500x250")
+            dialog.resizable(False, False)
+            dialog.attributes("-topmost", True)
+            dialog.protocol("WM_DELETE_WINDOW", on_stop)
+            dialog.grab_set()
+
+            label = ctk.CTkLabel(
+                dialog,
+                text=f"⏸️ Заполнена пачка из {batch_size} товаров (готово {processed} из {total})!\n\n"
+                     "Проверьте, опубликуйте и закройте отработанные вкладки в браузере.\n"
+                     "Когда будете готовы к следующей пачке — нажмите «Продолжить»,\n"
+                     "или «Остановить» для сохранения прогресса и выхода.",
+                font=("Arial", 13),
+                wraplength=460,
+                justify="center",
+            )
+            label.pack(pady=(20, 15), padx=20)
+
+            btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
+            btn_frame.pack(pady=10)
+
+            btn_next = ctk.CTkButton(
+                btn_frame,
+                text="▶️ Продолжить",
+                command=on_continue,
+                fg_color="#2eb82e",
+                hover_color="#208020",
+            )
+            btn_next.pack(side="left", padx=10)
+
+            btn_stop = ctk.CTkButton(
+                btn_frame,
+                text="⏹️ Остановить",
+                command=on_stop,
+                fg_color="#d32f2f",
+                hover_color="#c2185b",
+            )
+            btn_stop.pack(side="left", padx=10)
+
+        try:
+            self.after(0, show_dialog)
+        except (RuntimeError, tk.TclError):
+            return False
+
+        batch_event.wait()
+        return result["continue"]
+
+    def reset_manual_progress(self):
+        if self.is_running:
+            messagebox.showwarning("Внимание", "Нельзя сбрасывать прогресс во время работы конвейера!")
+            return
+        clear_state()
+        self.progress_bar.set(0)
+        self.stats_label.configure(text="Всего: 0/0 | Успешно: 0 | Ошибок: 0 | Среднее время: 0 сек.")
+        logger.info("🧹 Сохраненный прогресс ручных ссылок (Вкладка 1) очищен.")
+        messagebox.showinfo("Готово", "Сохраненный прогресс Вкладки 1 успешно очищен.")
+
     def start_pipeline(self):
         if self.is_running:
             messagebox.showwarning("Внимание", "Конвейер уже запущен!")
             return
-            
+
         urls_raw = self.url_textbox.get("1.0", "end").strip()
         if not urls_raw:
             messagebox.showwarning("Ошибка", "Список ссылок пуст!")
             return
-            
-        urls = [line.strip() for line in urls_raw.split("\n") if line.strip() and line.strip().startswith("http")]
+
+        urls = []
+        for raw_line in urls_raw.split("\n"):
+            cleaned_line = raw_line.strip()
+            if cleaned_line and cleaned_line.startswith("http"):
+                urls.append(cleaned_line)
+
         if not urls:
             messagebox.showwarning("Ошибка", "Не найдено валидных ссылок (должны начинаться с http)!")
             return
-            
+
+        if are_all_urls_completed(urls):
+            restart_all = messagebox.askyesno(
+                "Ссылки уже обработаны",
+                "Все указанные ссылки уже были выставлены ранее (по данным сохраненного прогресса).\n\n"
+                "Очистить историю прогресса и выставить их заново?",
+            )
+            if not restart_all:
+                return
+            clear_state()
+
         self.is_running = True
         self.should_stop = False
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
         self.sync_start_button.configure(state="disabled")
-        
+
         self.progress_bar.set(0)
         self.stats_label.configure(text=f"Всего: 0/{len(urls)} | Успешно: 0 | Ошибок: 0 | Среднее время: 0 сек.")
-        
+
         threading.Thread(target=self.run_pipeline, args=(urls,), daemon=True).start()
 
     def stop_pipeline(self):
@@ -1022,20 +1177,13 @@ class ShafaApp(ctk.CTk):
         logger.info("=== ЗАПУСК ПОТОКА АВТОМАТИЗАЦИИ ===")
         prevent_sleep()
         prepare_image_folder(SAVE_FOLDER)
-        
+
         deactivate_flag = self.deactivate_var.get()
         autopublish_flag = self.autopublish_var.get()
         use_secondary_flag = self.secondary_monitor_var.get()
         hidden_flag = self.hidden_mode_var.get()
-        
-        total = len(urls)
-        processed = 0
-        success = 0
-        failed = 0
-        total_time = 0
-        
+
         browser = None
-        poster = None
         parser = None
         try:
             self._cleanup_closed_browser()
@@ -1048,63 +1196,39 @@ class ShafaApp(ctk.CTk):
             )
             parser = ShafaParser()
 
-            # Проверка логина
-            if not browser.is_authorized():
-                if hidden_flag:
-                    browser.reveal_window(use_secondary_monitor=use_secondary_flag)
-                user_agreed = self.request_login_dialog()
-                if not user_agreed or not browser.is_authorized():
-                    logger.error("Авторизация не подтверждена. Конвейер остановлен.")
-                    return
-            
-            for url in urls:
-                if self.should_stop:
-                    logger.info("Конвейер остановлен пользователем.")
-                    break
-                    
-                logger.info(f"\n--- ОБРАБОТКА ТОВАРА: {url} ---")
-                start_time = time.perf_counter()
-                
-                product_data = None
-                try:
-                    product_data = parser.parse_item(url, fallback_driver=browser.driver)
-                    save_product_to_txt(product_data, INFO_TXT_PATH)
-                    save_product_to_json(product_data, INFO_JSON_PATH)
-                except Exception as e:
-                    logger.error(f"Ошибка сбора данных товара {url}: {e}", exc_info=True)
-                    failed += 1
-                    processed += 1
-                    avg_time = round(total_time / processed, 2) if processed > 0 else 0
-                    self.after(0, lambda p=processed, s=success, f=failed, a=avg_time: self.update_stats_display(p, total, s, f, a))
-                    continue
+            runner = PipelineRunner(
+                browser=browser,
+                poster=poster,
+                parser=parser,
+                profile_store=self.profile_store,
+                prepare_images_fn=prepare_images_for_upload,
+                cropped_folder=CROPPED_FOLDER,
+            )
 
-                try:
-                    processed_images = prepare_images_for_upload(product_data.downloaded_images, CROPPED_FOLDER)
-                    new_url = poster.publish(product_data, processed_images, deactivate_flag, autopublish_flag)
-                    if autopublish_flag and not new_url:
-                        raise RuntimeError("Публикация не подтверждена: Shafa не вернула URL нового товара")
-                    
-                    time_spent = round(time.perf_counter() - start_time, 2)
-                    total_time += time_spent
-                    success += 1
-                    processed += 1
-                    
-                    logger.info(f"Товар {url} успешно обработан за {time_spent} сек.")
-                    avg_time = round(total_time / processed, 2) if processed > 0 else 0
-                    self.after(0, lambda p=processed, s=success, f=failed, a=avg_time: self.update_stats_display(p, total, s, f, a))
-                    
-                except Exception as e:
-                    logger.error(f"Ошибка публикации товара {url}: {e}", exc_info=True)
-                    failed += 1
-                    processed += 1
-                    avg_time = round(total_time / processed, 2) if processed > 0 else 0
-                    self.after(0, lambda p=processed, s=success, f=failed, a=avg_time: self.update_stats_display(p, total, s, f, a))
+            def on_progress(processed, total, success, failed, avg_time):
+                self.after(
+                    0,
+                    lambda p=processed, t=total, s=success, f=failed, a=avg_time: self.update_stats_display(
+                        p, t, s, f, a
+                    ),
+                )
 
-            logger.info("\n=== КОНВЕЙЕР УСПЕШНО ЗАВЕРШЕН ===")
+            summary = runner.run_manual_urls(
+                urls=urls,
+                auto_publish=autopublish_flag,
+                deactivate_original=deactivate_flag,
+                use_secondary_monitor=use_secondary_flag,
+                hidden_mode=hidden_flag,
+                should_stop_fn=lambda: self.should_stop,
+                request_login_fn=self.request_login_dialog,
+                on_session_issue_fn=self.request_session_issue_dialog,
+                on_batch_pause_fn=self.request_batch_pause_dialog,
+                on_progress_fn=on_progress,
+            )
 
-            if browser and hidden_flag and not autopublish_flag:
-                browser.reveal_window(use_secondary_monitor=use_secondary_flag)
-            
+            if summary.get("authorized", False):
+                logger.info("\n=== КОНВЕЙЕР УСПЕШНО ЗАВЕРШЕН ===")
+
         except Exception as e:
             logger.error(f"Критическая ошибка конвейера: {e}", exc_info=True)
         finally:

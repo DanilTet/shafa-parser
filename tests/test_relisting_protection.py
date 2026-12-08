@@ -10,7 +10,7 @@
 """
 import pytest
 from unittest.mock import MagicMock
-from src.sync.matching_utils import (
+from src.sync.matching import (
     extract_item_sizes,
     is_relisted_match
 )

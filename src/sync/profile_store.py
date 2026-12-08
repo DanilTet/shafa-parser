@@ -1,16 +1,20 @@
-import os
 import json
+import os
 import re
 import time
 from datetime import datetime
+
 from src.config import SAVE_PROFILE_MAX_RETRIES, SAVE_PROFILE_RETRY_DELAY, SYNC_PROFILES_DIR
-from src.utils.logger import logger
-from src.sync.matching_utils import (
+from src.sync.matching import (
+    clean_item_title,
+    find_best_item_match,
     is_relisted_match,
     is_valid_item_title,
     normalize_slug,
     normalize_title,
 )
+from src.utils.logger import logger
+
 
 class ProfileStore:
     def __init__(self):
@@ -19,12 +23,10 @@ class ProfileStore:
     def _clean_username(self, username_or_url: str) -> str:
         """Извлекает и нормализует имя пользователя из URL или строки."""
         raw = username_or_url.strip()
-        # Если передан URL: https://shafa.ua/uk/member/daniltet07/clothes -> daniltet07
-        match = re.search(r'/member/([^/?#]+)', raw)
+        match = re.search(r"/member/([^/?#]+)", raw)
         if match:
             return match.group(1).lower()
-        # Убираем лишние слэши и спецсимволы
-        clean = re.sub(r'[^a-zA-Z0-9_\-\.]', '', raw).lower()
+        clean = re.sub(r"[^a-zA-Z0-9_\-\.]", "", raw).lower()
         return clean
 
     def get_profile_path(self, username_or_url: str) -> str:
@@ -57,7 +59,7 @@ class ProfileStore:
         """Извлекает читаемый заголовок из слага URL, если исходный заголовок пуст или является плашкой."""
         if not url:
             return ""
-        match = re.search(r'/\d+-([a-zA-Z0-9_-]+)', str(url))
+        match = re.search(r"/\d+-([a-zA-Z0-9_-]+)", str(url))
         if match:
             return match.group(1).replace("-", " ").strip()
         return ""
@@ -106,40 +108,42 @@ class ProfileStore:
         new_count = 0
         relinked_count = 0
 
-        # Собираем ID всех отсканированных товаров
-        scanned_ids = {str(item.get("item_id")) for item in scanned_items if item.get("item_id")}
+        scanned_ids = set()
+        for scanned in scanned_items:
+            raw_id = scanned.get("item_id")
+            if raw_id:
+                scanned_ids.add(str(raw_id))
 
-        # Находим уже перенесенные товары, чей старый донорский ID отсутствует в текущем каталоге
-        disappeared_published = {
-            old_id: entry for old_id, entry in profile_data.items()
-            if entry.get("status") == "published" and old_id not in scanned_ids
-        }
+        disappeared_published = {}
+        for old_id, entry in profile_data.items():
+            if entry.get("status") == "published" and old_id not in scanned_ids:
+                disappeared_published[old_id] = entry
 
         for item in scanned_items:
-            item_id = str(item.get("item_id"))
-            if not item_id:
+            raw_item_id = item.get("item_id")
+            if not raw_item_id:
                 continue
+            item_id = str(raw_item_id)
 
             if item_id not in profile_data:
-                # Проверяем, не является ли этот "новый" товар перевыставленной версией
-                # одного из ранее перенесенных товаров, чей старый ID пропал
                 matched_old_id = None
+                best_score = 0.0
                 for old_id, old_entry in list(disappeared_published.items()):
-                    is_match, score, reason = is_relisted_match(old_entry, item)
-                    if is_match:
+                    is_match, score, _reason = is_relisted_match(old_entry, item)
+                    if is_match and score > best_score:
+                        best_score = score
                         matched_old_id = old_id
-                        break
 
                 if matched_old_id:
-                    # Это перевыставление! Переносим связку на новый ID без создания дубля в очереди
                     relinked_entry = profile_data.pop(matched_old_id)
                     relinked_entry["item_id"] = item_id
                     relinked_entry["url"] = item.get("url", relinked_entry.get("url", ""))
-                    candidate_title = item.get("title", "")
-                    if is_valid_item_title(candidate_title):
-                        relinked_entry["title"] = candidate_title.strip()
-                    if item.get("price"):
-                        relinked_entry["price"] = str(item["price"])
+                    candidate_title = clean_item_title(item.get("title", ""))
+                    if candidate_title:
+                        relinked_entry["title"] = candidate_title
+                    new_price_val = item.get("price")
+                    if new_price_val is not None and str(new_price_val).strip() != "":
+                        relinked_entry["price"] = str(new_price_val).strip()
                     relinked_entry["donor_state"] = "active"
                     profile_data[item_id] = relinked_entry
                     del disappeared_published[matched_old_id]
@@ -149,36 +153,37 @@ class ProfileStore:
                         f"Связка сохранена без дублирования ({item.get('url')})"
                     )
                 else:
-                    # Настоящий новый товар донора
                     raw_title = item.get("title", "")
-                    if is_valid_item_title(raw_title):
-                        clean_title = raw_title.strip()
+                    cleaned_title = clean_item_title(raw_title)
+                    if cleaned_title:
+                        final_title = cleaned_title
                     else:
-                        clean_title = self._fallback_title_from_url(item.get("url", ""))
+                        final_title = self._fallback_title_from_url(item.get("url", ""))
 
                     profile_data[item_id] = {
                         "item_id": item_id,
                         "url": item.get("url", ""),
-                        "title": clean_title,
+                        "title": final_title,
                         "price": str(item.get("price", "")),
-                        "status": "pending",  # pending | published | skipped | failed
-                        "donor_state": "active",  # active | sold_or_deleted
+                        "status": "pending",
+                        "donor_state": "active",
                         "my_item_url": None,
                         "my_item_id": None,
                         "discovered_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         "published_at": None,
-                        "error": None
+                        "error": None,
                     }
                     new_count += 1
             else:
-                # Обновляем актуальную ссылку/цену/название, не затирая валидный заголовок плашкой или пустотой
                 new_url = item.get("url")
                 if new_url:
                     profile_data[item_id]["url"] = new_url
 
                 new_title = item.get("title", "")
                 if is_valid_item_title(new_title):
-                    profile_data[item_id]["title"] = new_title.strip()
+                    cleaned_existing_title = clean_item_title(new_title)
+                    if cleaned_existing_title:
+                        profile_data[item_id]["title"] = cleaned_existing_title
 
                 new_price = item.get("price")
                 if new_price is not None and str(new_price).strip() != "":
@@ -194,7 +199,15 @@ class ProfileStore:
         logger.info(msg)
         return new_count, len(profile_data)
 
-    def mark_item_status(self, username_or_url: str, item_id: str, status: str, error: str = None, my_item_url: str = None, my_item_id: str = None):
+    def mark_item_status(
+        self,
+        username_or_url: str,
+        item_id: str,
+        status: str,
+        error: str = None,
+        my_item_url: str = None,
+        my_item_id: str = None,
+    ):
         """Обновляет статус конкретного товара и опционально привязывает ссылку на опубликованный товар."""
         username = self._clean_username(username_or_url)
         item_id = str(item_id)
@@ -210,9 +223,15 @@ class ProfileStore:
                 if my_item_id:
                     profile_data[item_id]["my_item_id"] = my_item_id
             elif status == "failed":
-                profile_data[item_id]["error"] = str(error) if error else "Неизвестная ошибка"
+                if error:
+                    profile_data[item_id]["error"] = str(error)
+                else:
+                    profile_data[item_id]["error"] = "Неизвестная ошибка"
             elif status == "skipped":
-                profile_data[item_id]["error"] = str(error) if error else "Пропущено"
+                if error:
+                    profile_data[item_id]["error"] = str(error)
+                else:
+                    profile_data[item_id]["error"] = "Пропущено"
 
             self.save_profile(username, profile_data)
 
@@ -259,19 +278,32 @@ class ProfileStore:
             entry = profile_data.pop(old_id)
             entry["item_id"] = new_id
             entry["url"] = new_item_data.get("url", entry.get("url", ""))
-            new_title = new_item_data.get("title", "")
-            if is_valid_item_title(new_title):
-                entry["title"] = new_title.strip()
+
+            new_title = clean_item_title(new_item_data.get("title", ""))
+            if new_title:
+                entry["title"] = new_title
+
+            new_price = new_item_data.get("price")
+            if new_price is not None and str(new_price).strip() != "":
+                entry["price"] = str(new_price).strip()
+
             entry["donor_state"] = "active"
             profile_data[new_id] = entry
             self.save_profile(username, profile_data)
-            logger.info(f"🔄 Товар профиля '{username}' перепривязан со старого ID #{old_id} на новый актуальный ID #{new_id} ({entry['url']})")
+            logger.info(
+                f"🔄 Товар профиля '{username}' перепривязан со старого ID #{old_id} "
+                f"на новый актуальный ID #{new_id} ({entry['url']})"
+            )
 
     def get_items_by_status(self, username_or_url: str, status: str = "pending", limit: int = None) -> list[dict]:
         """Возвращает список товаров с указанным статусом."""
         username = self._clean_username(username_or_url)
         profile_data = self.load_profile(username)
-        items = [item for item in profile_data.values() if item.get("status") == status]
+        items = []
+        for item in profile_data.values():
+            if item.get("status") == status:
+                items.append(item)
+
         if limit and limit > 0:
             return items[:limit]
         return items
@@ -280,14 +312,14 @@ class ProfileStore:
         """Возвращает статистику по статусам товаров в профиле."""
         username = self._clean_username(username_or_url)
         profile_data = self.load_profile(username)
-        
+
         stats = {
             "total": len(profile_data),
             "pending": 0,
             "published": 0,
             "skipped": 0,
             "failed": 0,
-            "donor_sold": 0
+            "donor_sold": 0,
         }
         for item in profile_data.values():
             s = item.get("status", "pending")
@@ -295,7 +327,7 @@ class ProfileStore:
                 stats[s] += 1
             else:
                 stats["pending"] += 1
-                
+
             if item.get("donor_state") == "sold_or_deleted":
                 stats["donor_sold"] += 1
         return stats
@@ -310,52 +342,43 @@ class ProfileStore:
 
     def reconcile_listings(self, username_or_url: str, target_listings: list[dict]) -> int:
         """
-        Сверяет товары источника с уже опубликованными на целевом аккаунте по слагам URL и названиям.
-        Помечает найденные товары как 'published' и сохраняет ссылку на объявление пользователя.
+        Сверяет товары источника с уже опубликованными на целевом аккаунте по единым правилам matching.py:
+        с обязательной проверкой типа одежды (GARMENT_TYPES), размеров, близости цены,
+        фильтрацией служебных слов ('РЕЗЕРВ' и др.) и защитой 1-к-1.
         """
         username = self._clean_username(username_or_url)
         profile_data = self.load_profile(username)
         if not profile_data or not target_listings:
             return 0
 
-        # Индексируем объявления с целевого аккаунта
-        target_map_by_slug = {}
-        target_map_by_title = {}
-        
-        for item in target_listings:
-            slug = item.get("slug") or item.get("url", "")
-            norm_slug = self._normalize_slug(slug)
-            if norm_slug and len(norm_slug) > 3:
-                target_map_by_slug[norm_slug] = item
-
-            title = item.get("title", "")
-            norm_title = self._normalize_title(title)
-            if norm_title and len(norm_title) > 3:
-                target_map_by_title[norm_title] = item
-
+        claimed_target_ids = set()
         matched_count = 0
-        for item_id, item in profile_data.items():
-            source_slug = self._normalize_slug(item.get("url", ""))
-            source_title = self._normalize_title(item.get("title", ""))
 
-            matched_target_item = None
-            if source_slug and source_slug in target_map_by_slug:
-                matched_target_item = target_map_by_slug[source_slug]
-            elif source_title and source_title in target_map_by_title:
-                matched_target_item = target_map_by_title[source_title]
-            else:
-                for target_slug, target_item in target_map_by_slug.items():
-                    if len(target_slug) > 10 and (target_slug in source_slug or source_slug in target_slug):
-                        matched_target_item = target_item
-                        break
+        for _item_id, item in profile_data.items():
+            matched_target_item, _score, _reason = find_best_item_match(
+                item,
+                target_listings,
+                claimed_ids=claimed_target_ids,
+                mode="reconcile",
+                allow_cached_my_id=False,
+            )
 
             if matched_target_item:
-                is_new_match = item.get("status") != "published" or not item.get("my_item_url")
+                target_id = str(matched_target_item.get("item_id", "") or "")
+                if target_id:
+                    claimed_target_ids.add(target_id)
+
+                is_new_match = False
+                if item.get("status") != "published":
+                    is_new_match = True
+                elif not item.get("my_item_url"):
+                    is_new_match = True
+
                 item["status"] = "published"
                 if not item.get("published_at"):
                     item["published_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " (автосверка)"
                 item["my_item_url"] = matched_target_item.get("url")
-                item["my_item_id"] = str(matched_target_item.get("item_id", ""))
+                item["my_item_id"] = target_id
                 item["error"] = None
                 if is_new_match:
                     matched_count += 1
