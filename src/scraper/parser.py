@@ -17,7 +17,9 @@ from src.config import (
     SELECTOR_FALLBACK_PRICE_CSS,
     SELECTOR_FALLBACK_READ_MORE_XPATH,
 )
+from src.dictionaries import FALLBACK_DOM_IGNORED_BRAND_TEXTS
 from src.scraper.image_downloader import ImageDownloader, create_retry_session
+from src.utils.brand_utils import check_parsed_brand_consistency, clean_brand_name
 from src.utils.logger import logger
 
 
@@ -129,15 +131,25 @@ class ShafaParser:
         else:
             price = ""
 
-        # 1. Бренд
-        brand = ""
+        # 1. Бренд + сверка с явно указанным брендом в заголовке/описании
+        raw_brand = ""
         brand_field = prod.get("brand")
         if isinstance(brand_field, dict):
             brand_ref = brand_field.get("__ref")
             if brand_ref and isinstance(apollo.get(brand_ref), dict):
-                brand = apollo[brand_ref].get("name") or ""
+                raw_brand = apollo[brand_ref].get("name") or ""
             elif brand_field.get("name"):
-                brand = brand_field.get("name") or ""
+                raw_brand = brand_field.get("name") or ""
+        elif isinstance(brand_field, str):
+            raw_brand = brand_field
+
+        check_parsed_brand_consistency(
+            title=title,
+            description=description,
+            card_brand=raw_brand,
+            url=url,
+        )
+        brand = clean_brand_name(raw_brand)
 
         # 2. Состояние
         condition = ""
@@ -395,12 +407,14 @@ class ShafaParser:
         except Exception:
             condition = ""
 
-        brand = ""
-        try:
-            brand_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_BRAND_CSS)
-            brand = brand_el.text.strip()
-        except Exception:
-            brand = ""
+        raw_brand = self._extract_fallback_dom_brand(driver)
+        check_parsed_brand_consistency(
+            title=title,
+            description=description,
+            card_brand=raw_brand,
+            url=url,
+        )
+        brand = clean_brand_name(raw_brand)
 
         characteristics = {}
         try:
@@ -461,6 +475,48 @@ class ShafaParser:
             characteristics=characteristics,
             downloaded_images=downloaded_images,
         )
+
+    def _extract_fallback_dom_brand(self, driver) -> str:
+        """
+        Безопасно извлекает бренд карточки в резервном DOM-режиме,
+        исключая ссылки на каталог брендов в шапке (<header>), навигации (<nav>) и подвале (<footer>).
+        """
+        from selenium.webdriver.common.by import By
+
+        scoped_xpath = (
+            "//a[contains(@href, '/brands/') "
+            "and not(ancestor::header) "
+            "and not(ancestor::nav) "
+            "and not(ancestor::footer)]"
+        )
+        try:
+            candidates = driver.find_elements(By.XPATH, scoped_xpath)
+            if isinstance(candidates, (list, tuple)):
+                for el in candidates:
+                    try:
+                        if not el.is_displayed():
+                            continue
+                        candidate_text = el.text.strip()
+                        if not candidate_text:
+                            continue
+                        if candidate_text.lower() in FALLBACK_DOM_IGNORED_BRAND_TEXTS:
+                            continue
+                        return candidate_text
+                    except Exception:
+                        continue
+                return ""
+        except Exception:
+            pass
+
+        try:
+            brand_el = driver.find_element(By.CSS_SELECTOR, SELECTOR_FALLBACK_BRAND_CSS)
+            fallback_text = brand_el.text.strip()
+            if fallback_text and fallback_text.lower() not in FALLBACK_DOM_IGNORED_BRAND_TEXTS:
+                return fallback_text
+        except Exception:
+            pass
+
+        return ""
 
     def close(self):
         """Закрытие ресурсов парсера."""

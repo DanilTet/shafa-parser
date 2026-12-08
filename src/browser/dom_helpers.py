@@ -106,6 +106,52 @@ def close_modal_by_xpath(driver, modal_xpath: str = SELECTOR_CATEGORY_MODAL_XPAT
     return False
 
 
+def extract_combobox_dropdown_options(dropdown) -> list[tuple]:
+    """
+    Извлекает список листовых пунктов (element, text) из открытого меню React-Select,
+    отсеивая родительские контейнеры со склеенным многострочным текстом.
+    """
+    result = []
+    if dropdown is None:
+        return result
+
+    raw_divs = dropdown.find_elements(By.XPATH, ".//div")
+    if not isinstance(raw_divs, (list, tuple)):
+        return result
+
+    for option in raw_divs:
+        try:
+            raw_text = option.text
+            if raw_text is None:
+                continue
+            opt_text = str(raw_text).strip()
+            if not opt_text:
+                continue
+            if "\n" in opt_text:
+                continue
+
+            has_text_child_div = False
+            try:
+                child_divs = option.find_elements(By.XPATH, ".//div")
+                if isinstance(child_divs, (list, tuple)) and len(child_divs) > 0:
+                    for child in child_divs:
+                        child_txt = child.text
+                        if child_txt is not None and str(child_txt).strip():
+                            has_text_child_div = True
+                            break
+            except Exception:
+                has_text_child_div = False
+
+            if has_text_child_div:
+                continue
+
+            result.append((option, opt_text))
+        except Exception:
+            continue
+
+    return result
+
+
 def select_react_combobox_option(
     driver,
     input_element,
@@ -147,10 +193,9 @@ def select_react_combobox_option(
         dropdown = active_wait.until(
             EC.visibility_of_element_located((By.CSS_SELECTOR, dropdown_css))
         )
-        options = dropdown.find_elements(By.XPATH, ".//div")
-        for option in options:
+        options_with_text = extract_combobox_dropdown_options(dropdown)
+        for option, opt_text in options_with_text:
             try:
-                opt_text = option.text.strip()
                 if opt_text.lower() == target_lower:
                     driver.execute_script(
                         "arguments[0].scrollIntoView({block: 'center'});",

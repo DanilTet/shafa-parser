@@ -45,8 +45,16 @@ from src.browser.dom_helpers import (
     close_escape_popup,
     close_modal_by_xpath,
     escape_xpath_literal,
+    extract_combobox_dropdown_options,
     safe_react_input,
     select_react_combobox_option,
+)
+from src.utils.brand_utils import (
+    build_brand_search_queries,
+    clean_brand_name,
+    find_best_brand_option,
+    get_fallback_other_brands,
+    is_placeholder_brand,
 )
 from src.utils.logger import logger
 from src.publisher.category_matcher import (
@@ -414,27 +422,155 @@ class ShafaPoster:
         except Exception as e:
             logger.error(f"Не удалось выбрать состояние '{product.condition}': {e}")
 
-    def _fill_brand(self, product: Product):
-        if not product.brand:
-            return
-        logger.info(f"Выбор бренда: {product.brand}...")
+    def _focus_and_type_brand_query(self, brand_input, query_text: str, type_pause: float = 0.8):
+        """Фокусирует поле бренда, очищает предыдущий запрос и вводит строку поиска в React-Select."""
         try:
-            brand_xpath = SELECTOR_BRAND_INPUT_XPATH
-            brand_input = self.wait.until(EC.visibility_of_element_located((By.XPATH, brand_xpath)))
-            selected = select_react_combobox_option(
-                self.driver,
+            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", brand_input)
+        except Exception:
+            pass
+
+        try:
+            brand_input.click()
+        except Exception:
+            try:
+                self.driver.execute_script("arguments[0].click();", brand_input)
+            except Exception:
+                pass
+
+        self._safe_input(brand_input, "")
+        self._safe_input(brand_input, query_text)
+        if type_pause > 0:
+            time.sleep(type_pause)
+
+    def _try_select_brand_from_dropdown(
+        self,
+        brand_input,
+        query_text: str,
+        target_brand: str,
+        type_pause: float = 0.8,
+    ) -> tuple[bool, str, float]:
+        """
+        Вводит query_text в поле бренда, читает варианты из выпадающего меню и кликает ТОЛЬКО по тому варианту,
+        который прошёл проверку совпадения с target_brand (без учёта регистра, лишних пробелов и спецсимволов).
+        Никогда не кликает по первому случайному элементу списка.
+        """
+        self._focus_and_type_brand_query(brand_input, query_text, type_pause=type_pause)
+        try:
+            dropdown = self.wait.until(
+                EC.visibility_of_element_located((By.CSS_SELECTOR, SELECTOR_DROPDOWN_MENU_CSS))
+            )
+            options_with_text = extract_combobox_dropdown_options(dropdown)
+            best_option, best_text, best_score = find_best_brand_option(options_with_text, target_brand)
+            if best_option is not None and best_score > 0.0:
+                self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", best_option)
+                time.sleep(0.2)
+                try:
+                    best_option.click()
+                except Exception:
+                    self.driver.execute_script("arguments[0].click();", best_option)
+                return True, best_text, best_score
+        except Exception:
+            pass
+
+        return False, "", 0.0
+
+    def _select_fallback_other_brand(self, brand_input) -> bool:
+        """
+        Выбирает безопасный вариант 'Інший бренд' (или 'Другой бренд'), чтобы не оставлять
+        случайный бренд от автоподстановки ИИ Шафы или неотфильтрованного автокомплита.
+        """
+        for fallback_name in get_fallback_other_brands():
+            matched, chosen_text, _ = self._try_select_brand_from_dropdown(
                 brand_input,
-                product.brand,
-                wait=self.wait,
-                use_safe_input=True,
-                fallback_enter=False,
-                dropdown_css=SELECTOR_DROPDOWN_MENU_CSS,
+                query_text=fallback_name,
+                target_brand=fallback_name,
                 type_pause=0.8,
             )
-            if selected:
-                logger.info(f"Бренд '{product.brand}' успешно выбран.")
+            if matched:
+                logger.info(f"✅ Установлен резервный бренд '{chosen_text}'.")
+                return True
+
+        try:
+            self._safe_input(brand_input, "")
+            brand_input.send_keys(Keys.ESCAPE)
+        except Exception:
+            pass
+        logger.warning(
+            "⚠️ Не удалось выбрать 'Інший бренд' из выпадающего списка — "
+            "меню закрыто без выбора случайного варианта."
+        )
+        return False
+
+    def _fill_brand(self, product: Product) -> bool:
+        raw_brand = ""
+        if product.brand is not None:
+            raw_brand = str(product.brand).strip()
+
+        cleaned_brand = clean_brand_name(raw_brand)
+        if raw_brand and cleaned_brand and cleaned_brand != raw_brand:
+            logger.info(f"Нормализация названия бренда: '{raw_brand}' -> '{cleaned_brand}'")
+
+        try:
+            # 1. Если у донора бренд не указан, проверяем наличие поля «Бренд» и ставим «Інший бренд»,
+            #    чтобы перебить возможную ошибочную автоподстановку от ИИ Шафы.
+            if not cleaned_brand:
+                found_inputs = self.driver.find_elements(By.XPATH, SELECTOR_BRAND_INPUT_XPATH)
+                visible_brand_input = None
+                if isinstance(found_inputs, (list, tuple)):
+                    for candidate_input in found_inputs:
+                        try:
+                            if candidate_input.is_displayed():
+                                visible_brand_input = candidate_input
+                                break
+                        except Exception:
+                            continue
+                if visible_brand_input is None:
+                    return False
+
+                logger.info(
+                    "Бренд у донора не указан. Устанавливаем 'Інший бренд' "
+                    "для защиты от автоподстановки ИИ..."
+                )
+                return self._select_fallback_other_brand(visible_brand_input)
+
+            brand_input = self.wait.until(
+                EC.visibility_of_element_located((By.XPATH, SELECTOR_BRAND_INPUT_XPATH))
+            )
+
+            # 2. Если у донора уже стоит заглушка ('Інший бренд', 'Не вказано' и т.д.)
+            if is_placeholder_brand(cleaned_brand):
+                logger.info(f"У донора указан общий бренд '{raw_brand}'. Выбираем 'Інший бренд'...")
+                return self._select_fallback_other_brand(brand_input)
+
+            # 3. Поиск целевого бренда с верификацией текста варианта перед кликом
+            logger.info(f"Выбор бренда: {cleaned_brand}...")
+            search_queries = build_brand_search_queries(cleaned_brand)
+            for query in search_queries:
+                matched, chosen_text, score = self._try_select_brand_from_dropdown(
+                    brand_input,
+                    query_text=query,
+                    target_brand=cleaned_brand,
+                    type_pause=0.8,
+                )
+                if matched:
+                    if score >= 95.0:
+                        logger.info(f"Бренд '{chosen_text}' успешно выбран.")
+                    else:
+                        logger.info(
+                            f"Выбрано близкое совпадение бренда '{chosen_text}' "
+                            f"(целевой: '{cleaned_brand}', оценка: {score})."
+                        )
+                    return True
+
+            # 4. Точного или близкого совпадения нет — не выбираем случайный бренд, ставим «Інший бренд»
+            logger.warning(
+                f"⚠️ Бренд '{raw_brand}' (после очистки: '{cleaned_brand}') не найден "
+                f"в выпадающем списке Шафы. Ставим 'Інший бренд'."
+            )
+            return self._select_fallback_other_brand(brand_input)
         except Exception as e:
             logger.error(f"Ошибка при выборе бренда: {e}")
+            return False
 
     def _fill_size(self, product: Product):
         target_sizes = product.characteristics.get('розмір:', []) or product.characteristics.get('розмір', [])
@@ -904,10 +1040,12 @@ class ShafaPoster:
                 first_word = title_parts[0]
         if first_word:
             keywords.append(first_word)
-        if product.brand:
-            keywords.append(product.brand)
-        if first_word and product.brand:
-            keywords.append(f"{first_word} {product.brand}")
+        cleaned_kw_brand = clean_brand_name(product.brand)
+        has_real_brand = bool(cleaned_kw_brand) and not is_placeholder_brand(cleaned_kw_brand)
+        if has_real_brand:
+            keywords.append(cleaned_kw_brand)
+        if first_word and has_real_brand:
+            keywords.append(f"{first_word} {cleaned_kw_brand}")
 
         unique_keywords = []
         for kw in keywords:

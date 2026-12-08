@@ -61,14 +61,17 @@ class BrowserManager:
         self,
         use_secondary_monitor: bool = True,
         hidden_mode: bool = False,
-        profile_path: str = CHROME_PROFILE_PATH,
+        profile_path: str = None,
         auto_start: bool = True,
     ):
         self.driver = None
         self.wait = None
         self.hidden_mode = hidden_mode
         self.use_secondary_monitor = use_secondary_monitor
-        self.profile_path = profile_path
+        if profile_path is None:
+            self.profile_path = CHROME_PROFILE_PATH
+        else:
+            self.profile_path = profile_path
         self._initial_tab_consumed = False
 
         if auto_start:
