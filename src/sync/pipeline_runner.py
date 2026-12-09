@@ -15,8 +15,10 @@ import re
 import time
 from selenium.webdriver.common.by import By
 
+import src.config as app_config
 from src.config import (
     CROPPED_FOLDER,
+    HASH_IMAGES_ON_PUBLISH,
     INFO_JSON_PATH,
     INFO_TXT_PATH,
     MANUAL_BATCH_SIZE,
@@ -27,9 +29,12 @@ from src.config import (
 )
 from src.sync.profile_store import ProfileStore
 from src.utils.file_utils import save_product_to_json, save_product_to_txt
+from src.utils.image_hash_utils import compute_gallery_phashes_from_files, get_gallery_phashes
 from src.utils.image_utils import prepare_images_for_upload
 from src.utils.logger import logger
 from src.utils.state_manager import prepare_manual_state, update_item_status
+
+_INITIAL_RUNNER_HASH_ON_PUBLISH_FLAG = HASH_IMAGES_ON_PUBLISH
 
 CAPTCHA_TITLE_MARKERS = (
     "just a moment",
@@ -219,6 +224,7 @@ class PipelineRunner:
         pause_min: float = PAUSE_BETWEEN_ITEMS_MIN,
         pause_max: float = PAUSE_BETWEEN_ITEMS_MAX,
         state_path: str = None,
+        hash_images_on_publish: bool = None,
     ):
         self.browser = browser
         self.poster = poster
@@ -239,6 +245,14 @@ class PipelineRunner:
         self.pause_min = pause_min
         self.pause_max = pause_max
         self.state_path = state_path
+        self.hash_images_on_publish = hash_images_on_publish
+
+    def _is_hash_images_on_publish_enabled(self) -> bool:
+        if self.hash_images_on_publish is not None:
+            return bool(self.hash_images_on_publish)
+        if HASH_IMAGES_ON_PUBLISH != _INITIAL_RUNNER_HASH_ON_PUBLISH_FLAG:
+            return bool(HASH_IMAGES_ON_PUBLISH)
+        return bool(getattr(app_config, "HASH_IMAGES_ON_PUBLISH", False))
 
     def _check_auth_non_destructive(self, auto_publish: bool) -> bool:
         """
@@ -500,6 +514,7 @@ class PipelineRunner:
                             new_url=new_url,
                             my_item_id=my_item_id,
                             time_spent=time_spent,
+                            processed_images=processed_images,
                         )
                     break
 
@@ -668,7 +683,13 @@ class PipelineRunner:
                 "title": url,
             })
 
-        def handle_success(item: dict, new_url: str, my_item_id: str, time_spent: float):
+        def handle_success(
+            item: dict,
+            new_url: str,
+            my_item_id: str,
+            time_spent: float,
+            processed_images: list = None,
+        ):
             if auto_publish:
                 manual_status = "success"
             else:
@@ -745,14 +766,32 @@ class PipelineRunner:
         )
         total_items = len(pending_items)
 
-        def handle_success(item: dict, new_url: str, my_item_id: str, time_spent: float):
+        def handle_success(
+            item: dict,
+            new_url: str,
+            my_item_id: str,
+            time_spent: float,
+            processed_images: list = None,
+        ):
             donor_item_id = item["item_id"]
+            computed_my_hashes = None
+            if self._is_hash_images_on_publish_enabled():
+                if processed_images:
+                    local_hashes = compute_gallery_phashes_from_files(processed_images)
+                    if local_hashes:
+                        computed_my_hashes = local_hashes
+                if not computed_my_hashes and new_url:
+                    remote_hashes = get_gallery_phashes(new_url)
+                    if remote_hashes:
+                        computed_my_hashes = remote_hashes
+
             self.profile_store.mark_item_status(
                 username,
                 donor_item_id,
                 "published",
                 my_item_url=new_url,
                 my_item_id=my_item_id,
+                my_image_hashes=computed_my_hashes,
             )
             if my_item_id:
                 logger.info(f"🔗 Связка зафиксирована: донор #{donor_item_id} → мой товар #{my_item_id} ({new_url})")

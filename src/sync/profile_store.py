@@ -4,7 +4,13 @@ import re
 import time
 from datetime import datetime
 
-from src.config import SAVE_PROFILE_MAX_RETRIES, SAVE_PROFILE_RETRY_DELAY, SYNC_PROFILES_DIR
+import src.config as app_config
+from src.config import (
+    HASH_IMAGES_ON_PUBLISH,
+    SAVE_PROFILE_MAX_RETRIES,
+    SAVE_PROFILE_RETRY_DELAY,
+    SYNC_PROFILES_DIR,
+)
 from src.sync.matching import (
     clean_item_title,
     find_best_item_match,
@@ -13,12 +19,25 @@ from src.sync.matching import (
     normalize_slug,
     normalize_title,
 )
+from src.utils.image_hash_utils import get_gallery_phashes
 from src.utils.logger import logger
+
+DONOR_HASH_CACHE_KEY = "_donor_image_hashes"
+_INITIAL_HASH_ON_PUBLISH_FLAG = HASH_IMAGES_ON_PUBLISH
 
 
 class ProfileStore:
-    def __init__(self):
+    def __init__(self, gallery_hash_fetcher=None):
         os.makedirs(SYNC_PROFILES_DIR, exist_ok=True)
+        if gallery_hash_fetcher is not None:
+            self.gallery_hash_fetcher = gallery_hash_fetcher
+        else:
+            self.gallery_hash_fetcher = get_gallery_phashes
+
+    def _is_hash_images_on_publish_enabled(self) -> bool:
+        if HASH_IMAGES_ON_PUBLISH != _INITIAL_HASH_ON_PUBLISH_FLAG:
+            return bool(HASH_IMAGES_ON_PUBLISH)
+        return bool(getattr(app_config, "HASH_IMAGES_ON_PUBLISH", False))
 
     def _clean_username(self, username_or_url: str) -> str:
         """Извлекает и нормализует имя пользователя из URL или строки."""
@@ -43,17 +62,48 @@ class ProfileStore:
                 profiles.append(fname[:-5])
         return sorted(profiles)
 
-    def load_profile(self, username_or_url: str) -> dict[str, dict]:
-        """Загружает базу товаров для указанного профиля."""
+    def _load_raw_profile_json(self, username_or_url: str) -> dict:
+        """Загружает сырой JSON-словарь профиля с диска (включая служебный кэш хешей)."""
         filepath = self.get_profile_path(username_or_url)
         if not os.path.exists(filepath):
             return {}
         try:
             with open(filepath, "r", encoding="utf-8") as f:
-                return json.load(f)
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                return loaded
+            return {}
         except Exception as e:
             logger.error(f"Ошибка чтения базы профиля {filepath}: {e}")
             return {}
+
+    def _split_raw_profile_data(self, raw_data: dict) -> tuple[dict[str, dict], dict[str, list[str]]]:
+        """Отделяет записи товаров от служебного кэша хешей несканированных товаров донора."""
+        items_map = {}
+        donor_hash_cache = {}
+        if not isinstance(raw_data, dict):
+            return items_map, donor_hash_cache
+
+        raw_cache = raw_data.get(DONOR_HASH_CACHE_KEY)
+        if isinstance(raw_cache, dict):
+            for cand_id, cand_hashes in raw_cache.items():
+                if isinstance(cand_hashes, list) and len(cand_hashes) > 0:
+                    donor_hash_cache[str(cand_id)] = list(cand_hashes)
+
+        for key, value in raw_data.items():
+            key_str = str(key)
+            if key_str == DONOR_HASH_CACHE_KEY or key_str.startswith("_"):
+                continue
+            if isinstance(value, dict):
+                items_map[key_str] = value
+
+        return items_map, donor_hash_cache
+
+    def load_profile(self, username_or_url: str) -> dict[str, dict]:
+        """Загружает базу товаров для указанного профиля."""
+        raw_data = self._load_raw_profile_json(username_or_url)
+        items_map, _donor_cache = self._split_raw_profile_data(raw_data)
+        return items_map
 
     def _fallback_title_from_url(self, url: str) -> str:
         """Извлекает читаемый заголовок из слага URL, если исходный заголовок пуст или является плашкой."""
@@ -64,13 +114,39 @@ class ProfileStore:
             return match.group(1).replace("-", " ").strip()
         return ""
 
-    def save_profile(self, username_or_url: str, data: dict):
+    def save_profile(self, username_or_url: str, data: dict, donor_hash_cache: dict = None):
         """Атомарно сохраняет базу товаров на диск через os.replace с повторами при блокировке в Windows."""
         filepath = self.get_profile_path(username_or_url)
         temp_filepath = filepath + ".tmp"
+
+        if donor_hash_cache is not None:
+            merged_cache = dict(donor_hash_cache)
+        else:
+            existing_raw = self._load_raw_profile_json(username_or_url)
+            _existing_items, merged_cache = self._split_raw_profile_data(existing_raw)
+
+        clean_items = {}
+        if isinstance(data, dict):
+            for key, val in data.items():
+                key_str = str(key)
+                if key_str == DONOR_HASH_CACHE_KEY or key_str.startswith("_"):
+                    continue
+                if isinstance(val, dict):
+                    clean_items[key_str] = val
+
+        for cached_donor_id in list(merged_cache.keys()):
+            if cached_donor_id in clean_items:
+                cached_hashes = merged_cache.pop(cached_donor_id)
+                if not clean_items[cached_donor_id].get("donor_image_hashes") and cached_hashes:
+                    clean_items[cached_donor_id]["donor_image_hashes"] = list(cached_hashes)
+
+        payload = dict(clean_items)
+        if merged_cache:
+            payload[DONOR_HASH_CACHE_KEY] = merged_cache
+
         try:
             with open(temp_filepath, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(payload, f, ensure_ascii=False, indent=2)
 
             replaced = False
             last_error = None
@@ -145,6 +221,7 @@ class ProfileStore:
                     if new_price_val is not None and str(new_price_val).strip() != "":
                         relinked_entry["price"] = str(new_price_val).strip()
                     relinked_entry["donor_state"] = "active"
+                    relinked_entry.pop("donor_image_hashes", None)
                     profile_data[item_id] = relinked_entry
                     del disappeared_published[matched_old_id]
                     relinked_count += 1
@@ -207,6 +284,7 @@ class ProfileStore:
         error: str = None,
         my_item_url: str = None,
         my_item_id: str = None,
+        my_image_hashes: list[str] = None,
     ):
         """Обновляет статус конкретного товара и опционально привязывает ссылку на опубликованный товар."""
         username = self._clean_username(username_or_url)
@@ -222,6 +300,15 @@ class ProfileStore:
                     profile_data[item_id]["my_item_url"] = my_item_url
                 if my_item_id:
                     profile_data[item_id]["my_item_id"] = my_item_id
+
+                if my_image_hashes:
+                    profile_data[item_id]["my_image_hashes"] = list(my_image_hashes)
+                elif self._is_hash_images_on_publish_enabled():
+                    target_my_url = profile_data[item_id].get("my_item_url")
+                    if target_my_url and not profile_data[item_id].get("my_image_hashes"):
+                        computed_hashes = self.gallery_hash_fetcher(target_my_url)
+                        if computed_hashes:
+                            profile_data[item_id]["my_image_hashes"] = list(computed_hashes)
             elif status == "failed":
                 if error:
                     profile_data[item_id]["error"] = str(error)
@@ -235,7 +322,15 @@ class ProfileStore:
 
             self.save_profile(username, profile_data)
 
-    def update_item_mapping(self, username_or_url: str, item_id: str, my_item_url: str, my_item_id: str = None):
+    def update_item_mapping(
+        self,
+        username_or_url: str,
+        item_id: str,
+        my_item_url: str,
+        my_item_id: str = None,
+        my_image_hashes: list[str] = None,
+        compute_hashes_if_enabled: bool = True,
+    ):
         """Привязывает ссылку и ID товара в личном кабинете к товару донора."""
         username = self._clean_username(username_or_url)
         item_id = str(item_id)
@@ -245,7 +340,75 @@ class ProfileStore:
             profile_data[item_id]["my_item_url"] = my_item_url
             if my_item_id:
                 profile_data[item_id]["my_item_id"] = str(my_item_id)
+
+            if my_image_hashes:
+                profile_data[item_id]["my_image_hashes"] = list(my_image_hashes)
+            elif compute_hashes_if_enabled and self._is_hash_images_on_publish_enabled():
+                if my_item_url and not profile_data[item_id].get("my_image_hashes"):
+                    computed_hashes = self.gallery_hash_fetcher(my_item_url)
+                    if computed_hashes:
+                        profile_data[item_id]["my_image_hashes"] = list(computed_hashes)
+
             self.save_profile(username, profile_data)
+
+    def get_my_image_hashes(self, username_or_url: str, item_id: str) -> list[str] | None:
+        """Возвращает сохранённые pHash нашего товара из JSON профиля (если они уже закэшированы)."""
+        username = self._clean_username(username_or_url)
+        profile_data = self.load_profile(username)
+        entry = profile_data.get(str(item_id))
+        if not isinstance(entry, dict):
+            return None
+        saved_hashes = entry.get("my_image_hashes")
+        if isinstance(saved_hashes, list) and len(saved_hashes) > 0:
+            return list(saved_hashes)
+        return None
+
+    def save_my_image_hashes(self, username_or_url: str, item_id: str, hashes: list[str]):
+        """Сохраняет вычисленные pHash нашего товара в запись профиля JSON."""
+        if not hashes:
+            return
+        username = self._clean_username(username_or_url)
+        key_id = str(item_id)
+        profile_data = self.load_profile(username)
+        if key_id in profile_data:
+            profile_data[key_id]["my_image_hashes"] = list(hashes)
+            self.save_profile(username, profile_data)
+
+    def get_donor_image_hashes(self, username_or_url: str, donor_item_id: str) -> list[str] | None:
+        """Возвращает закэшированные pHash товара донора по его ID из JSON профиля."""
+        username = self._clean_username(username_or_url)
+        donor_id = str(donor_item_id)
+        raw_data = self._load_raw_profile_json(username)
+        items_map, donor_cache = self._split_raw_profile_data(raw_data)
+
+        entry = items_map.get(donor_id)
+        if isinstance(entry, dict):
+            entry_hashes = entry.get("donor_image_hashes")
+            if isinstance(entry_hashes, list) and len(entry_hashes) > 0:
+                return list(entry_hashes)
+
+        cached_hashes = donor_cache.get(donor_id)
+        if isinstance(cached_hashes, list) and len(cached_hashes) > 0:
+            return list(cached_hashes)
+
+        return None
+
+    def save_donor_image_hashes(self, username_or_url: str, donor_item_id: str, hashes: list[str]):
+        """Сохраняет pHash галереи товара донора в JSON профиля (в запись товара или кэш по ID донора)."""
+        if not hashes:
+            return
+        username = self._clean_username(username_or_url)
+        donor_id = str(donor_item_id)
+        raw_data = self._load_raw_profile_json(username)
+        items_map, donor_cache = self._split_raw_profile_data(raw_data)
+
+        if donor_id in items_map:
+            items_map[donor_id]["donor_image_hashes"] = list(hashes)
+            donor_cache.pop(donor_id, None)
+        else:
+            donor_cache[donor_id] = list(hashes)
+
+        self.save_profile(username, items_map, donor_hash_cache=donor_cache)
 
     def mark_donor_sold(self, username_or_url: str, item_id: str):
         """Помечает товар донора как проданный или удаленный."""
@@ -272,9 +435,15 @@ class ProfileStore:
         username = self._clean_username(username_or_url)
         old_id = str(old_id)
         new_id = str(new_item_data.get("item_id"))
-        profile_data = self.load_profile(username)
+        raw_data = self._load_raw_profile_json(username)
+        profile_data, donor_cache = self._split_raw_profile_data(raw_data)
 
         if old_id in profile_data:
+            existing_new_entry = profile_data.get(new_id)
+            existing_new_hashes = None
+            if isinstance(existing_new_entry, dict):
+                existing_new_hashes = existing_new_entry.get("donor_image_hashes")
+
             entry = profile_data.pop(old_id)
             entry["item_id"] = new_id
             entry["url"] = new_item_data.get("url", entry.get("url", ""))
@@ -287,9 +456,22 @@ class ProfileStore:
             if new_price is not None and str(new_price).strip() != "":
                 entry["price"] = str(new_price).strip()
 
+            resolved_donor_hashes = new_item_data.get("donor_image_hashes")
+            if not resolved_donor_hashes:
+                resolved_donor_hashes = existing_new_hashes
+            if not resolved_donor_hashes:
+                resolved_donor_hashes = donor_cache.pop(new_id, None)
+            else:
+                donor_cache.pop(new_id, None)
+
+            if isinstance(resolved_donor_hashes, list) and len(resolved_donor_hashes) > 0:
+                entry["donor_image_hashes"] = list(resolved_donor_hashes)
+            else:
+                entry.pop("donor_image_hashes", None)
+
             entry["donor_state"] = "active"
             profile_data[new_id] = entry
-            self.save_profile(username, profile_data)
+            self.save_profile(username, profile_data, donor_hash_cache=donor_cache)
             logger.info(
                 f"🔄 Товар профиля '{username}' перепривязан со старого ID #{old_id} "
                 f"на новый актуальный ID #{new_id} ({entry['url']})"
@@ -353,6 +535,8 @@ class ProfileStore:
 
         claimed_target_ids = set()
         matched_count = 0
+        hashes_updated = False
+        hash_on_publish = self._is_hash_images_on_publish_enabled()
 
         for _item_id, item in profile_data.items():
             matched_target_item, _score, _reason = find_best_item_match(
@@ -380,11 +564,19 @@ class ProfileStore:
                 item["my_item_url"] = matched_target_item.get("url")
                 item["my_item_id"] = target_id
                 item["error"] = None
+
+                if hash_on_publish and item.get("my_item_url") and not item.get("my_image_hashes"):
+                    computed_hashes = self.gallery_hash_fetcher(item["my_item_url"])
+                    if computed_hashes:
+                        item["my_image_hashes"] = list(computed_hashes)
+                        hashes_updated = True
+
                 if is_new_match:
                     matched_count += 1
 
-        if matched_count > 0:
+        if matched_count > 0 or hashes_updated:
             self.save_profile(username, profile_data)
+        if matched_count > 0:
             logger.info(f"Автосверка для '{username}': сопоставлено и привязано товаров: {matched_count} шт.")
 
         return matched_count

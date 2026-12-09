@@ -114,6 +114,14 @@ IMAGE_JPEG_QUALITY = 95
 IMAGE_MIN_WIDTH_PX = 50
 IMAGE_MIN_HEIGHT_PX = 50
 
+# Перцептивное хеширование (pHash) галерей товаров
+# По умолчанию строго False, чтобы не нагружать слабые ПК и не замедлять обычную публикацию
+HASH_IMAGES_ON_PUBLISH = False
+IMAGE_HASH_MIN_SIZE_PX = 200
+PHASH_STRONG_DISTANCE_THRESHOLD = 8
+PHASH_MEDIUM_DISTANCE_THRESHOLD = 12
+PHASH_MEDIUM_MIN_MATCHES = 2
+
 # Параметры HTTP-ретраев при скачивании изображений
 HTTP_RETRY_TOTAL = 3
 HTTP_RETRY_BACKOFF_FACTOR = 0.5

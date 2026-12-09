@@ -517,6 +517,45 @@ def is_relisted_match(item_a: dict, item_b: dict) -> tuple[bool, float, str]:
     return compare_items(item_a, item_b, mode="relist", allow_cached_my_id=False)
 
 
+def is_phash_candidate_compatible(source_item: dict, candidate_item: dict) -> bool:
+    """
+    Проверяет предварительную совместимость кандидата для фото-сверки (pHash) в аудите:
+    1) Тот же тип одежды GARMENT_TYPES (если тип определён у обоих товаров).
+    2) Совместимый размер (если размер определён у обоих товаров).
+    Ценовой фильтр намеренно не применяется, так как при перевыставлении цена может сильно меняться.
+    """
+    if not source_item or not candidate_item:
+        return False
+
+    type_a = detect_item_garment_type(source_item)
+    if type_a is None and source_item.get("my_item_url"):
+        type_a = detect_garment_type(str(source_item.get("my_item_url")))
+
+    type_b = detect_item_garment_type(candidate_item)
+    if type_a is not None and type_b is not None and type_a != type_b:
+        return False
+
+    slug_source_a = source_item.get("slug") or source_item.get("url", "")
+    raw_slug_a = extract_raw_slug(slug_source_a)
+    clean_title_a = clean_item_title(source_item.get("title", ""))
+    sizes_a = extract_item_sizes(f"{raw_slug_a} {clean_title_a}")
+    if not sizes_a and source_item.get("my_item_url"):
+        my_raw_slug = extract_raw_slug(str(source_item.get("my_item_url")))
+        sizes_a = extract_item_sizes(my_raw_slug)
+
+    slug_source_b = candidate_item.get("slug") or candidate_item.get("url", "")
+    raw_slug_b = extract_raw_slug(slug_source_b)
+    clean_title_b = clean_item_title(candidate_item.get("title", ""))
+    sizes_b = extract_item_sizes(f"{raw_slug_b} {clean_title_b}")
+
+    if sizes_a and sizes_b:
+        common_sizes = sizes_a.intersection(sizes_b)
+        if not common_sizes:
+            return False
+
+    return True
+
+
 def find_best_item_match(
     source_item: dict,
     candidates: list[dict],
