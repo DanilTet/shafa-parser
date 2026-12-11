@@ -66,6 +66,178 @@ FEMALE_GENDER_EXACT_TOKENS = {
     "womens",
 }
 
+POPULAR_BRAND_ALIASES = {
+    "marks_spencer": (
+        "marks & spencer",
+        "marks spencer",
+        "m&s collection",
+        "m&s man",
+        "ms collection",
+        "m&s",
+        "blue harbour",
+        "autograph",
+        "per una",
+        "ms",
+    ),
+    "ff": (
+        "tailoring by ff",
+        "f&f",
+        "ff",
+    ),
+    "levis": (
+        "levi's",
+        "levi’s",
+        "levi_s",
+        "levis",
+    ),
+    "hm": (
+        "h&m",
+        "divided",
+        "hm",
+    ),
+    "ca": (
+        "c&a",
+        "ca",
+    ),
+    "next": (
+        "next signature",
+        "next",
+    ),
+    "ralph_lauren": (
+        "polo ralph lauren",
+        "ralph lauren",
+    ),
+    "tommy_hilfiger": ("tommy hilfiger",),
+    "charles_tyrwhitt": ("charles tyrwhitt",),
+    "burton": ("burton",),
+    "twisted_tailor": ("twisted tailor",),
+    "moss": ("moss",),
+    "french_connection": (
+        "french connection",
+        "fcuk",
+    ),
+    "ted_baker": ("ted baker",),
+    "hugo_boss": (
+        "hugo boss",
+        "boss",
+    ),
+    "zara": ("zara",),
+    "uniqlo": ("uniqlo",),
+    "massimo_dutti": ("massimo dutti",),
+    "primark": ("primark",),
+    "shein": ("shein",),
+    "asos": ("asos",),
+    "yours": ("yours",),
+    "george": ("george",),
+    "new_look": ("new look",),
+    "river_island": ("river island",),
+    "topshop": ("topshop",),
+    "topman": ("topman",),
+    "mango": ("mango",),
+    "bershka": ("bershka",),
+    "pull_bear": (
+        "pull&bear",
+        "pull bear",
+    ),
+    "stradivarius": ("stradivarius",),
+    "reserved": ("reserved",),
+    "adidas": ("adidas",),
+    "nike": ("nike",),
+    "puma": ("puma",),
+    "reebok": ("reebok",),
+    "columbia": ("columbia",),
+    "the_north_face": ("the north face",),
+    "lacoste": ("lacoste",),
+    "calvin_klein": ("calvin klein",),
+    "diesel": ("diesel",),
+    "wrangler": ("wrangler",),
+    "lee": ("lee",),
+    "gap": ("gap",),
+    "esprit": ("esprit",),
+    "s_oliver": (
+        "s.oliver",
+        "s oliver",
+    ),
+    "tom_tailor": ("tom tailor",),
+    "jack_jones": (
+        "jack & jones",
+        "jack jones",
+    ),
+    "selected": ("selected",),
+    "only": ("only",),
+    "vero_moda": ("vero moda",),
+    "vila": ("vila",),
+    "cos": ("cos",),
+    "monki": ("monki",),
+    "weekday": ("weekday",),
+    "arket": ("arket",),
+    "hollister": ("hollister",),
+    "abercrombie": ("abercrombie",),
+    "gant": ("gant",),
+    "barbour": ("barbour",),
+    "ben_sherman": ("ben sherman",),
+    "fred_perry": ("fred perry",),
+    "superdry": ("superdry",),
+    "allsaints": (
+        "all saints",
+        "allsaints",
+    ),
+    "karen_millen": ("karen millen",),
+    "hobbs": ("hobbs",),
+    "whistles": ("whistles",),
+    "phase_eight": ("phase eight",),
+    "monsoon": ("monsoon",),
+    "accessorize": ("accessorize",),
+    "oasis": ("oasis",),
+    "warehouse": ("warehouse",),
+    "wallis": ("wallis",),
+    "dorothy_perkins": ("dorothy perkins",),
+    "evans": ("evans",),
+    "boohoo": ("boohoo",),
+    "prettylittlething": ("prettylittlething",),
+    "missguided": ("missguided",),
+    "nasty_gal": ("nasty gal",),
+    "collusion": ("collusion",),
+}
+
+
+def _build_brand_alias_regex(alias: str) -> re.Pattern:
+    """Строит регулярное выражение со строгими границами токенов/фраз для алиаса бренда."""
+    parts = alias.lower().split()
+    regex_pieces = []
+    for part in parts:
+        if part == "&":
+            regex_pieces.append(r"[\s\-_]*&[\s\-_]*")
+        else:
+            if "&" in part:
+                sub_parts = part.split("&")
+                escaped_subs = []
+                for sub in sub_parts:
+                    escaped_subs.append(re.escape(sub))
+                piece = r"\s*&\s*".join(escaped_subs)
+            else:
+                piece = re.escape(part)
+            if regex_pieces and not regex_pieces[-1].endswith(r"[\s\-_]*"):
+                regex_pieces.append(r"[\s\-_]+")
+            regex_pieces.append(piece)
+
+    body = "".join(regex_pieces)
+    pattern_str = r"(?<![a-zа-яіїєґ0-9])" + body + r"(?![a-zа-яіїєґ0-9])"
+    return re.compile(pattern_str, flags=re.IGNORECASE)
+
+
+def _compile_popular_brand_patterns() -> list[tuple[str, list[re.Pattern]]]:
+    compiled = []
+    for canonical_brand, aliases in POPULAR_BRAND_ALIASES.items():
+        patterns = []
+        for alias in aliases:
+            patterns.append(_build_brand_alias_regex(alias))
+        compiled.append((canonical_brand, patterns))
+    return compiled
+
+
+COMPILED_BRAND_PATTERNS = _compile_popular_brand_patterns()
+
 
 def is_valid_item_title(title: str) -> bool:
     """
@@ -620,12 +792,66 @@ def detect_item_gender(item: dict) -> str | None:
     return None
 
 
+def detect_brand(text: str) -> str | None:
+    """
+    Извлекает канонический ключ популярного бренда из текста (заголовок / слаг).
+    Если найдено 0 или более 1 разного бренда — возвращает None.
+    """
+    if not text:
+        return None
+
+    lower_text = str(text).lower()
+    matched_brands = set()
+
+    for canonical_brand, patterns in COMPILED_BRAND_PATTERNS:
+        for pattern in patterns:
+            if pattern.search(lower_text):
+                matched_brands.add(canonical_brand)
+                break
+        if len(matched_brands) > 1:
+            return None
+
+    if len(matched_brands) == 1:
+        for brand_key in matched_brands:
+            return brand_key
+
+    return None
+
+
+def detect_item_brand(item_dict: dict) -> str | None:
+    """
+    Определяет канонический бренд товара по title, raw_slug/url и с фоллбеком на my_item_url.
+    Если найдено 0 или более 1 разного бренда — возвращает None.
+    """
+    if not item_dict:
+        return None
+
+    clean_title = clean_item_title(item_dict.get("title", ""))
+    slug_source = item_dict.get("slug") or item_dict.get("url", "")
+    raw_slug = extract_raw_slug(slug_source)
+    primary_text = f"{clean_title} {raw_slug}".strip()
+
+    primary_brand = detect_brand(primary_text)
+    if primary_brand is not None:
+        return primary_brand
+
+    my_item_url = str(item_dict.get("my_item_url", "") or "")
+    if my_item_url:
+        my_raw_slug = extract_raw_slug(my_item_url)
+        if my_raw_slug:
+            return detect_brand(my_raw_slug)
+        return detect_brand(my_item_url)
+
+    return None
+
+
 def is_phash_candidate_compatible(source_item: dict, candidate_item: dict) -> bool:
     """
     Проверяет предварительную совместимость кандидата для фото-сверки (pHash) в аудите:
     1) Тот же тип одежды GARMENT_TYPES (если тип определён у обоих товаров).
     2) Отсутствие конфликта пола (male vs female; unisex и неопределённый пол не блокируются).
-    3) Совместимый размер (если размер определён у обоих товаров).
+    3) Отсутствие конфликта бренда (если бренд определён у обоих товаров и различается).
+    4) Совместимый размер (если размер определён у обоих товаров).
     Ценовой фильтр намеренно не применяется, так как при перевыставлении цена может сильно меняться.
     """
     if not source_item or not candidate_item:
@@ -642,6 +868,11 @@ def is_phash_candidate_compatible(source_item: dict, candidate_item: dict) -> bo
     gender_a = detect_item_gender(source_item)
     gender_b = detect_item_gender(candidate_item)
     if gender_a is not None and gender_b is not None and gender_a != gender_b:
+        return False
+
+    brand_a = detect_item_brand(source_item)
+    brand_b = detect_item_brand(candidate_item)
+    if brand_a is not None and brand_b is not None and brand_a != brand_b:
         return False
 
     slug_source_a = source_item.get("slug") or source_item.get("url", "")

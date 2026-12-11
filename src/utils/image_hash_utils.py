@@ -19,6 +19,7 @@ from src.config import (
     PHASH_MEDIUM_MAX_MIN_DISTANCE,
     PHASH_MEDIUM_MIN_MATCHES,
     PHASH_STRONG_DISTANCE_THRESHOLD,
+    PHASH_STRONG_MAX_MIN_DISTANCE,
 )
 from src.scraper.image_downloader import create_retry_session
 from src.scraper.parser import extract_apollo_state_from_html
@@ -765,14 +766,17 @@ def is_strict_strong_phash_match(
     min_distance: int | None,
     min_strong_pairs: int = PHASH_STRONG_MIN_MATCHES,
     single_photo_max_distance: int = PHASH_SINGLE_PHOTO_MAX_DISTANCE,
+    strong_max_min_distance: int = PHASH_STRONG_MAX_MIN_DISTANCE,
 ) -> bool:
     """
     Единая строгая проверка strong_phash_match для Прохода 1 и Прохода 2:
-    - минимум min_strong_pairs (2) независимые пары с dist <= PHASH_STRONG_DISTANCE_THRESHOLD (8), ИЛИ
+    - минимум min_strong_pairs (2) независимые пары с dist <= PHASH_STRONG_DISTANCE_THRESHOLD (8)
+      И min_distance <= strong_max_min_distance (6), ИЛИ
     - 1 пара с dist <= single_photo_max_distance (4), только если в одной из галерей всего 1 хеш.
     """
     if strong_matches >= min_strong_pairs:
-        return True
+        if min_distance is not None and min_distance <= strong_max_min_distance:
+            return True
 
     if hashes_a_count == 1 or hashes_b_count == 1:
         if strong_matches >= 1 and min_distance is not None:
@@ -789,11 +793,13 @@ def are_galleries_matching(
     medium_threshold: int = PHASH_MEDIUM_DISTANCE_THRESHOLD,
     medium_min_matches: int = PHASH_MEDIUM_MIN_MATCHES,
     medium_max_min_distance: int = PHASH_MEDIUM_MAX_MIN_DISTANCE,
+    strong_max_min_distance: int = PHASH_STRONG_MAX_MIN_DISTANCE,
 ) -> GalleryMatchResult:
     """
     Сравнивает каждый хеш из hashes_a с каждым хешем из hashes_b по Хэмминговой дистанции.
     Правило совпадения галерей:
-    - strong_phash_match: минимум 2 независимые пары с dist <= 8 (strong_threshold),
+    - strong_phash_match: минимум 2 независимые пары с dist <= 8 (strong_threshold)
+      и min_distance <= 6 (strong_max_min_distance),
       ИЛИ 1 пара с dist <= 4, только если хотя бы в одной из галерей всего 1 хеш;
     - double_medium_phash_match: минимум 3 независимые пары с dist <= 10 (medium_threshold)
       и min_distance <= 6 (medium_max_min_distance).
@@ -842,6 +848,7 @@ def are_galleries_matching(
         len(parsed_b),
         strong_matches,
         min_distance,
+        strong_max_min_distance=strong_max_min_distance,
     ):
         return GalleryMatchResult(
             is_match=True,

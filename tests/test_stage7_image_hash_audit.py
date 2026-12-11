@@ -11,7 +11,9 @@ import src.config as app_config
 from src.models import Product
 from src.sync.matching import (
     compare_items,
+    detect_brand,
     detect_gender,
+    detect_item_brand,
     detect_item_gender,
     extract_item_sizes,
     is_phash_candidate_compatible,
@@ -338,13 +340,23 @@ def test_are_galleries_matching_thresholds_and_distant_rejection():
     assert res_single_photo_strong.strong_matches == 1
     assert res_single_photo_strong.reason == "strong_phash_match"
 
-    # 1c. 2 независимые пары с dist <= 8 -> True (strong_phash_match)
+    # 1c. 2 независимые пары ровно по dist == 8 (min_dist == 8 > 6) -> False (no_phash_match)
     cand_2_dist_8 = _flip_lowest_bits(base_a2, 8)
     assert hamming_distance(base_a2, cand_2_dist_8) == 8
-    res_two_strong = are_galleries_matching([base_a1, base_a2], [cand_dist_8, cand_2_dist_8])
+    res_two_dist_8 = are_galleries_matching([base_a1, base_a2], [cand_dist_8, cand_2_dist_8])
+    assert bool(res_two_dist_8) is False
+    assert res_two_dist_8.is_match is False
+    assert res_two_dist_8.min_distance == 8
+    assert res_two_dist_8.strong_matches == 2
+    assert res_two_dist_8.reason == "no_phash_match"
+
+    # 1d. 2 независимые пары с dist == 6 и dist == 8 (min_dist == 6 <= 6) -> True (strong_phash_match)
+    cand_1_dist_6_strong = _flip_lowest_bits(base_a1, 6)
+    assert hamming_distance(base_a1, cand_1_dist_6_strong) == 6
+    res_two_strong = are_galleries_matching([base_a1, base_a2], [cand_1_dist_6_strong, cand_2_dist_8])
     assert bool(res_two_strong) is True
     assert res_two_strong.is_match is True
-    assert res_two_strong.min_distance == 8
+    assert res_two_strong.min_distance == 6
     assert res_two_strong.strong_matches == 2
     assert res_two_strong.reason == "strong_phash_match"
 
@@ -1069,10 +1081,10 @@ def test_pass2_rejects_single_min_dist_8_pair_and_accepts_two_strong_pairs(store
     assert sold_single_pair[0]["donor_item_id"] == "800"
     assert store.load_profile(username)["800"]["donor_state"] == "sold_or_deleted"
 
-    # Случай 2: 2 сильные пары (dist=7 и dist=8 <= 8) -> ПРОХОДИТ Проход 2, товар остаётся active
-    cand_strong_1 = _flip_lowest_bits(my_h1, 7)
+    # Случай 2: 2 сильные пары (dist=6 и dist=8, min_dist <= 6) -> ПРОХОДИТ Проход 2, товар остаётся active
+    cand_strong_1 = _flip_lowest_bits(my_h1, 6)
     cand_strong_2 = _flip_lowest_bits(my_h2, 8)
-    assert hamming_distance(my_h1, cand_strong_1) == 7
+    assert hamming_distance(my_h1, cand_strong_1) == 6
     assert hamming_distance(my_h2, cand_strong_2) == 8
     store.save_donor_image_hashes(username, "801", [cand_strong_1, cand_strong_2])
 
@@ -1733,3 +1745,111 @@ def test_upsert_scanned_items_does_not_relink_audit_ignored_entry(store):
     assert updated_profile["9201"]["my_item_id"] == "888201"
     assert "9299" in updated_profile
     assert updated_profile["9299"]["status"] == "pending"
+
+
+def test_strong_phash_match_requires_min_distance_le_6():
+    """
+    Проверяет порог PHASH_STRONG_MAX_MIN_DISTANCE = 6 для многофотового strong_phash_match:
+    - две пары ровно по dist=8 (min_dist=8) больше не дают strong_phash_match;
+    - две пары с min_dist=6 и dist=8 дают strong_phash_match.
+    """
+    base_h1 = "0000000000000000"
+    base_h2 = "ffff0000ffff0000"
+
+    cand_h1_dist_8 = _flip_lowest_bits(base_h1, 8)
+    cand_h2_dist_8 = _flip_lowest_bits(base_h2, 8)
+    assert hamming_distance(base_h1, cand_h1_dist_8) == 8
+    assert hamming_distance(base_h2, cand_h2_dist_8) == 8
+
+    res_both_8 = are_galleries_matching([base_h1, base_h2], [cand_h1_dist_8, cand_h2_dist_8])
+    assert res_both_8.is_match is False
+    assert res_both_8.min_distance == 8
+    assert res_both_8.strong_matches == 2
+    assert res_both_8.reason == "no_phash_match"
+
+    cand_h1_dist_6 = _flip_lowest_bits(base_h1, 6)
+    assert hamming_distance(base_h1, cand_h1_dist_6) == 6
+
+    res_6_and_8 = are_galleries_matching([base_h1, base_h2], [cand_h1_dist_6, cand_h2_dist_8])
+    assert res_6_and_8.is_match is True
+    assert res_6_and_8.min_distance == 6
+    assert res_6_and_8.strong_matches == 2
+    assert res_6_and_8.reason == "strong_phash_match"
+
+
+def test_phash_candidate_compatible_soft_brand_conflict_filter():
+    """
+    Проверяет мягкий фильтр конфликта брендов в detect_item_brand и is_phash_candidate_compatible:
+    - режет Twisted Tailor vs Burton и Moss vs French Connection;
+    - пропускает tailoring by ff <-> f&f, marks spencer <-> m&s и sasha fabian <-> без бренда;
+    - при 0 или >1 разном бренде в тексте detect_brand возвращает None.
+    """
+    twisted_shirt = {
+        "title": "Чоловіча сорочка Twisted Tailor M чорна 100% бавовна",
+        "url": "https://shafa.ua/uk/men/rubashki/rubashki/208467563-cholovicha-sorochka-twisted-tailor-m-chorna-100-bavovna",
+    }
+    burton_shirt = {
+        "title": "Сорочка чоловіча Burton Menswear London чорна M 100% бавовна",
+        "url": "https://shafa.ua/uk/item/220627397-sorochka-_-cholovicha-_-burton-menswear-london-_-chorna-_-m-_-100",
+    }
+    assert detect_item_brand(twisted_shirt) == "twisted_tailor"
+    assert detect_item_brand(burton_shirt) == "burton"
+    assert is_phash_candidate_compatible(twisted_shirt, burton_shirt) is False
+
+    moss_shirt = {
+        "title": "Чоловіча сорочка Moss біла XS-S 100% бавовна",
+        "url": "https://shafa.ua/uk/item/217217005-cholovicha-sorochka-moss-bila-xs-s-100-bavovna",
+    }
+    fc_shirt = {
+        "title": "Сорочка чоловіча French Connection біла S 100% бавовна",
+        "url": "https://shafa.ua/uk/item/220920977-sorochka-cholovicha-french-connection-bila-s-100-bavovna",
+    }
+    assert detect_item_brand(moss_shirt) == "moss"
+    assert detect_item_brand(fc_shirt) == "french_connection"
+    assert is_phash_candidate_compatible(moss_shirt, fc_shirt) is False
+
+    tailoring_ff = {
+        "title": "Чоловіча сорочка Tailoring by FF біла L",
+        "url": "https://shafa.ua/uk/men/rubashki/1001-cholovicha-sorochka-tailoring-by-ff-bila-l",
+    }
+    ff_shirt = {
+        "title": "Сорочка чоловіча F&F біла L",
+        "url": "https://shafa.ua/uk/men/rubashki/1002-sorochka-cholovicha-ff-bila-l",
+    }
+    assert detect_item_brand(tailoring_ff) == "ff"
+    assert detect_item_brand(ff_shirt) == "ff"
+    assert is_phash_candidate_compatible(tailoring_ff, ff_shirt) is True
+
+    marks_spencer_shirt = {
+        "title": "Чоловіча сорочка Marks Spencer біла M",
+        "url": "https://shafa.ua/uk/men/rubashki/213720179-cholovicha-sorochka-marks-spencer-bila-m-bavovna",
+    }
+    ms_shirt = {
+        "title": "Чоловіча сорочка M&S біла S - M бавовна поліестер",
+        "url": "https://shafa.ua/uk/item/220920725-cholovicha-sorochka-ms-bila-s-m-bavovna-poliester",
+    }
+    assert detect_item_brand(marks_spencer_shirt) == "marks_spencer"
+    assert detect_item_brand(ms_shirt) == "marks_spencer"
+    assert is_phash_candidate_compatible(marks_spencer_shirt, ms_shirt) is True
+
+    sasha_fabian_card = {
+        "title": "Сукня жіноча Sasha Fabian синя M",
+        "url": "https://shafa.ua/uk/women/platya/3001-suknya-zhinocha-sasha-fabian-sinya-m",
+    }
+    no_brand_card = {
+        "title": "Сукня жіноча вечірня синя M",
+        "url": "https://shafa.ua/uk/women/platya/3002-suknya-zhinocha-vechirnya-sinya-m",
+    }
+    assert detect_item_brand(sasha_fabian_card) is None
+    assert detect_item_brand(no_brand_card) is None
+    assert is_phash_candidate_compatible(sasha_fabian_card, no_brand_card) is True
+
+    # Несколько разных брендов в одном тексте -> None (не режем)
+    assert detect_brand("Сорочка Zara Mango біла M") is None
+    # Фоллбек на my_item_url, если в title/url бренда нет
+    fallback_item = {
+        "title": "Чоловіча сорочка біла M",
+        "url": "https://shafa.ua/uk/p/555111",
+        "my_item_url": "https://shafa.ua/uk/men/rubashki/555222-sorochka-burton-bila-m",
+    }
+    assert detect_item_brand(fallback_item) == "burton"
