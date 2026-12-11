@@ -64,6 +64,65 @@ from src.publisher.category_matcher import (
 )
 
 
+_KEYWORD_JUNK_PUNCT_RE = re.compile(r'[,;:#·•|/\\"]+')
+_KEYWORD_MULTI_SPACE_RE = re.compile(r"\s+")
+_KEYWORD_EDGE_STRIP_CHARS = " .-–—"
+
+
+def sanitize_keyword_tag(raw_tag) -> str:
+    """
+    Очищает один тег (user_tags) от запятых и мусорной пунктуации перед вводом на Shafa.ua.
+    Возвращает пустую строку, если после очистки тег пустой или не содержит букв/цифр.
+    """
+    if raw_tag is None:
+        return ""
+
+    text = str(raw_tag)
+    text = _KEYWORD_JUNK_PUNCT_RE.sub(" ", text)
+    text = _KEYWORD_MULTI_SPACE_RE.sub(" ", text).strip()
+    text = text.strip(_KEYWORD_EDGE_STRIP_CHARS)
+    text = _KEYWORD_MULTI_SPACE_RE.sub(" ", text).strip()
+
+    if not text:
+        return ""
+
+    has_alnum = False
+    for ch in text:
+        if ch.isalnum():
+            has_alnum = True
+            break
+
+    if not has_alnum:
+        return ""
+
+    return text
+
+
+def prepare_keyword_tags(raw_tags) -> list:
+    """
+    Санитизирует список тегов и удаляет дубликаты без учёта регистра.
+    """
+    if not raw_tags:
+        return []
+
+    cleaned_tags = []
+    seen_lower = set()
+
+    for raw_tag in raw_tags:
+        cleaned = sanitize_keyword_tag(raw_tag)
+        if not cleaned:
+            continue
+
+        cleaned_lower = cleaned.lower()
+        if cleaned_lower in seen_lower:
+            continue
+
+        seen_lower.add(cleaned_lower)
+        cleaned_tags.append(cleaned)
+
+    return cleaned_tags
+
+
 class ShafaPoster:
     def __init__(
         self,
@@ -1032,25 +1091,33 @@ class ShafaPoster:
 
     def _fill_keywords(self, product: Product):
         logger.info("Генерация и заполнение ключевых слов...")
-        keywords = []
+        raw_keywords = []
         first_word = ""
         if product.title:
             title_parts = product.title.split()
-            if title_parts:
-                first_word = title_parts[0]
+            for part in title_parts:
+                candidate = sanitize_keyword_tag(part)
+                if candidate:
+                    first_word = candidate
+                    break
         if first_word:
-            keywords.append(first_word)
-        cleaned_kw_brand = clean_brand_name(product.brand)
-        has_real_brand = bool(cleaned_kw_brand) and not is_placeholder_brand(cleaned_kw_brand)
-        if has_real_brand:
-            keywords.append(cleaned_kw_brand)
-        if first_word and has_real_brand:
-            keywords.append(f"{first_word} {cleaned_kw_brand}")
+            raw_keywords.append(first_word)
 
-        unique_keywords = []
-        for kw in keywords:
-            if kw not in unique_keywords:
-                unique_keywords.append(kw)
+        raw_brand = clean_brand_name(product.brand)
+        has_real_brand = bool(raw_brand) and not is_placeholder_brand(raw_brand)
+        cleaned_kw_brand = ""
+        if has_real_brand:
+            cleaned_kw_brand = sanitize_keyword_tag(raw_brand)
+            if not cleaned_kw_brand or is_placeholder_brand(cleaned_kw_brand):
+                has_real_brand = False
+                cleaned_kw_brand = ""
+
+        if has_real_brand:
+            raw_keywords.append(cleaned_kw_brand)
+        if first_word and has_real_brand:
+            raw_keywords.append(f"{first_word} {cleaned_kw_brand}")
+
+        unique_keywords = prepare_keyword_tags(raw_keywords)
 
         if not unique_keywords:
             return
@@ -1063,11 +1130,14 @@ class ShafaPoster:
             time.sleep(0.5)
 
             for key in unique_keywords:
-                logger.info(f"Ввод ключевого слова: {key}...")
+                safe_key = sanitize_keyword_tag(key)
+                if not safe_key:
+                    continue
+                logger.info(f"Ввод ключевого слова: {safe_key}...")
                 selected = select_react_combobox_option(
                     self.driver,
                     keyword_input,
-                    key,
+                    safe_key,
                     wait=self.wait,
                     use_safe_input=False,
                     fallback_enter=True,
@@ -1075,7 +1145,7 @@ class ShafaPoster:
                     type_pause=1.0,
                 )
                 if selected:
-                    logger.info(f"✅ Добавлено ключевое слово: {key}")
+                    logger.info(f"✅ Добавлено ключевое слово: {safe_key}")
                 time.sleep(0.5)
         except Exception as e:
             logger.error(f"Ошибка при заполнении ключевых слов: {e}")
