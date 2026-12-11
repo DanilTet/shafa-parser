@@ -48,16 +48,51 @@ CAPTCHA_TITLE_MARKERS = (
     "ddos-guard",
 )
 
+CAPTCHA_URL_MARKERS = (
+    "/cdn-cgi/",
+    "__cf_chl",
+    "/challenge",
+    "/captcha",
+    "?captcha",
+    "&captcha",
+)
+
 CAPTCHA_DOM_CSS_SELECTOR = (
     "iframe[src*='challenges.cloudflare.com'], "
     "iframe[src*='turnstile'], "
-    "iframe[src*='recaptcha'], "
+    "iframe[src*='recaptcha/api2/bframe'], "
+    "iframe[src*='recaptcha/enterprise/bframe'], "
     "iframe[src*='hcaptcha'], "
     "#challenge-running, "
     "#challenge-form, "
     "#cf-challenge-running, "
     "[class*='cf-turnstile']"
 )
+
+
+def _is_captcha_node_visible(node) -> bool:
+    """Проверяет, что найденный DOM-узел капчи реально видим на экране и не является скрытым 0x0-элементом."""
+    if node is None:
+        return False
+
+    try:
+        if not node.is_displayed():
+            return False
+    except Exception:
+        return False
+
+    try:
+        size = getattr(node, "size", None)
+        if isinstance(size, dict):
+            width = size.get("width")
+            height = size.get("height")
+            if isinstance(width, (int, float)) and isinstance(height, (int, float)):
+                if width < 20 or height < 20:
+                    return False
+    except Exception:
+        pass
+
+    return True
 
 
 def extract_shafa_item_id(url: str) -> str | None:
@@ -106,8 +141,9 @@ def inspect_page_for_session_issue(driver) -> str | None:
         if "/login" in current_url or "/signup" in current_url or "/auth" in current_url:
             return "auth"
 
-        if "/cdn-cgi/" in current_url or "challenge" in current_url or "captcha" in current_url:
-            return "captcha"
+        for url_marker in CAPTCHA_URL_MARKERS:
+            if url_marker in current_url:
+                return "captcha"
 
     try:
         raw_title = driver.title
@@ -122,8 +158,10 @@ def inspect_page_for_session_issue(driver) -> str | None:
     if current_url.startswith("http"):
         try:
             captcha_nodes = driver.find_elements(By.CSS_SELECTOR, CAPTCHA_DOM_CSS_SELECTOR)
-            if isinstance(captcha_nodes, (list, tuple)) and len(captcha_nodes) > 0:
-                return "captcha"
+            if isinstance(captcha_nodes, (list, tuple)):
+                for node in captcha_nodes:
+                    if _is_captcha_node_visible(node):
+                        return "captcha"
         except Exception:
             pass
 

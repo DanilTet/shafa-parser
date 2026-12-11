@@ -803,3 +803,42 @@ def test_gui_batch_and_captcha_dialogs_handle_wm_delete_window_cleanly():
 
     assert batch_res is False
     assert captcha_res is False
+
+
+def test_inspect_page_for_session_issue_ignores_hidden_recaptcha_and_product_slug():
+    """
+    Проверяет, что детектор капчи не даёт ложного срабатывания на обычной странице товара:
+    - селектор не цепляет фоновый iframe[src*='recaptcha'] (grecaptcha-badge/anchor);
+    - скрытые (is_displayed=False) или 0x0 iframe капчи игнорируются;
+    - слово 'challenge' внутри слага товара (/uk/item/226793076-futbolka-challenge-m) не триггерит капчу;
+    - реально видимый виджет капчи (is_displayed=True и нормальный размер) детектируется как 'captcha'.
+    """
+    from src.sync.pipeline_runner import (
+        CAPTCHA_DOM_CSS_SELECTOR,
+        inspect_page_for_session_issue,
+    )
+
+    assert "iframe[src*='recaptcha']," not in CAPTCHA_DOM_CSS_SELECTOR
+    assert "iframe[src*='recaptcha/api2/bframe']" in CAPTCHA_DOM_CSS_SELECTOR
+
+    hidden_node = MagicMock()
+    hidden_node.is_displayed.return_value = False
+    hidden_node.size = {"width": 300, "height": 400}
+
+    zero_size_node = MagicMock()
+    zero_size_node.is_displayed.return_value = True
+    zero_size_node.size = {"width": 0, "height": 0}
+
+    mock_driver = MagicMock()
+    mock_driver.current_url = "https://shafa.ua/uk/item/226793076-futbolka-challenge-m"
+    mock_driver.title = "Футболка Challenge M — купити на Shafa.ua"
+    mock_driver.find_elements.return_value = [hidden_node, zero_size_node]
+
+    assert inspect_page_for_session_issue(mock_driver) is None
+
+    visible_challenge = MagicMock()
+    visible_challenge.is_displayed.return_value = True
+    visible_challenge.size = {"width": 320, "height": 420}
+    mock_driver.find_elements.return_value = [hidden_node, visible_challenge]
+
+    assert inspect_page_for_session_issue(mock_driver) == "captcha"
