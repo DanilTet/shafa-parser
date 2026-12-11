@@ -35,6 +35,37 @@ SLUG_SERVICE_WORDS = {
     "chernetka",
 }
 
+UNISEX_GENDER_PREFIXES = (
+    "унісекс",
+    "унисекс",
+    "unisex",
+    "uniseks",
+)
+
+MALE_GENDER_PREFIXES = (
+    "чоловіч",
+    "cholovich",
+    "мужск",
+    "muzhsk",
+)
+
+MALE_GENDER_EXACT_TOKENS = {
+    "men",
+    "mens",
+}
+
+FEMALE_GENDER_PREFIXES = (
+    "жіноч",
+    "zhinoch",
+    "женск",
+    "zhensk",
+)
+
+FEMALE_GENDER_EXACT_TOKENS = {
+    "women",
+    "womens",
+}
+
 
 def is_valid_item_title(title: str) -> bool:
     """
@@ -271,8 +302,11 @@ def extract_item_sizes(text: str) -> set[str]:
     found = set()
 
     # 1. Буквенные размеры (отдельные токены, исключая притяжательное 's в Levi's и бренды H&M / M&S)
+    # Склеиваем размеры с пробелом/дефисом вида '2 xl', '3 xl', '4 xl', '5 xl' -> '2xl'..'5xl',
+    # чтобы '3 xl 54' определялся как 3xl ('xxxl'), а не как обычный 'xl'.
     s_for_letters = re.sub(r"[a-z0-9]['’`]s\b", " ", s)
     s_for_letters = re.sub(r"\b[a-z]\s*&\s*[a-z]\b", " ", s_for_letters)
+    s_for_letters = re.sub(r"\b([2-5])[\s\-_]+xl\b", r"\1xl", s_for_letters)
     tokens = re.split(r"[^a-z0-9]", s_for_letters)
     for t in tokens:
         if t in LETTER_SIZES:
@@ -517,11 +551,81 @@ def is_relisted_match(item_a: dict, item_b: dict) -> tuple[bool, float, str]:
     return compare_items(item_a, item_b, mode="relist", allow_cached_my_id=False)
 
 
+def detect_gender(text: str) -> str | None:
+    """
+    Извлекает пол товара ('male' | 'female' | None) из заголовка или URL.
+    Если явно указано унісекс/unisex, присутствуют оба пола или пол не определён — возвращает None.
+    """
+    if not text:
+        return None
+
+    tokens = re.findall(r"[a-zа-яіїєґ0-9]+", str(text).lower())
+    if not tokens:
+        return None
+
+    has_male = False
+    has_female = False
+
+    for token in tokens:
+        for unisex_prefix in UNISEX_GENDER_PREFIXES:
+            if token.startswith(unisex_prefix):
+                return None
+
+        if token in MALE_GENDER_EXACT_TOKENS:
+            has_male = True
+        else:
+            for male_prefix in MALE_GENDER_PREFIXES:
+                if token.startswith(male_prefix):
+                    has_male = True
+                    break
+
+        if token in FEMALE_GENDER_EXACT_TOKENS:
+            has_female = True
+        else:
+            for female_prefix in FEMALE_GENDER_PREFIXES:
+                if token.startswith(female_prefix):
+                    has_female = True
+                    break
+
+    if has_male and has_female:
+        return None
+    if has_male:
+        return "male"
+    if has_female:
+        return "female"
+    return None
+
+
+def detect_item_gender(item: dict) -> str | None:
+    """
+    Определяет пол товара ('male' | 'female' | None) по заголовку, слагу и URL.
+    При отсутствии явного пола в основных полях дополнительно проверяет my_item_url.
+    """
+    if not item:
+        return None
+
+    clean_title = clean_item_title(item.get("title", ""))
+    raw_slug = str(item.get("slug", "") or "")
+    item_url = str(item.get("url", "") or "")
+    primary_text = f"{clean_title} {raw_slug} {item_url}".strip()
+
+    primary_gender = detect_gender(primary_text)
+    if primary_gender is not None:
+        return primary_gender
+
+    my_item_url = str(item.get("my_item_url", "") or "")
+    if my_item_url:
+        return detect_gender(my_item_url)
+
+    return None
+
+
 def is_phash_candidate_compatible(source_item: dict, candidate_item: dict) -> bool:
     """
     Проверяет предварительную совместимость кандидата для фото-сверки (pHash) в аудите:
     1) Тот же тип одежды GARMENT_TYPES (если тип определён у обоих товаров).
-    2) Совместимый размер (если размер определён у обоих товаров).
+    2) Отсутствие конфликта пола (male vs female; unisex и неопределённый пол не блокируются).
+    3) Совместимый размер (если размер определён у обоих товаров).
     Ценовой фильтр намеренно не применяется, так как при перевыставлении цена может сильно меняться.
     """
     if not source_item or not candidate_item:
@@ -533,6 +637,11 @@ def is_phash_candidate_compatible(source_item: dict, candidate_item: dict) -> bo
 
     type_b = detect_item_garment_type(candidate_item)
     if type_a is not None and type_b is not None and type_a != type_b:
+        return False
+
+    gender_a = detect_item_gender(source_item)
+    gender_b = detect_item_gender(candidate_item)
+    if gender_a is not None and gender_b is not None and gender_a != gender_b:
         return False
 
     slug_source_a = source_item.get("slug") or source_item.get("url", "")

@@ -356,7 +356,10 @@ class ShafaApp(ctk.CTk):
         self.audit_label.grid(row=0, column=0, padx=10, pady=8, sticky="w")
 
         saved_profiles = self.profile_store.get_saved_profiles()
-        combo_values = ["🔍 Проверить ВСЕ сохраненные профили"] + saved_profiles if saved_profiles else ["(Нет сохраненных профилей)"]
+        if saved_profiles:
+            combo_values = ["🔍 Проверить ВСЕ сохраненные профили"] + saved_profiles
+        else:
+            combo_values = ["(Нет сохраненных профилей)"]
         self.audit_profile_combo = ctk.CTkComboBox(
             self.audit_control_frame,
             values=combo_values,
@@ -477,8 +480,17 @@ class ShafaApp(ctk.CTk):
                     return
 
             def on_progress(msg, frac):
-                self.after(0, lambda: self.audit_status_label.configure(text=msg))
-                self.after(0, lambda: self.audit_progress_bar.set(frac))
+                clamped_frac = float(frac)
+                if clamped_frac < 0.0:
+                    clamped_frac = 0.0
+                elif clamped_frac > 1.0:
+                    clamped_frac = 1.0
+
+                def apply_audit_progress(status_text=msg, bar_value=clamped_frac):
+                    self.audit_status_label.configure(text=status_text)
+                    self.audit_progress_bar.set(bar_value)
+
+                self.after(0, apply_audit_progress)
 
             results = []
             if "ВСЕ" in choice:

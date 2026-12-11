@@ -9,6 +9,13 @@ from PIL import Image, ImageDraw
 
 import src.config as app_config
 from src.models import Product
+from src.sync.matching import (
+    compare_items,
+    detect_gender,
+    detect_item_gender,
+    extract_item_sizes,
+    is_phash_candidate_compatible,
+)
 from src.sync.pipeline_runner import PipelineRunner
 from src.sync.profile_store import ProfileStore
 from src.sync.sold_checker import SoldChecker
@@ -298,26 +305,50 @@ def test_gallery_url_deduplication_small_icons_and_network_errors():
 def test_are_galleries_matching_thresholds_and_distant_rejection():
     """
     Проверяет правила are_galleries_matching:
-    - хотя бы 1 пара с dist <= 8 -> совпадение;
-    - ровно 1 пара с dist = 9..12 -> отказ;
-    - хотя бы 2 независимые пары с dist <= 12 -> совпадение;
+    - одиночная пара с dist == 8 (даже если в одной галерее 1 хеш) -> отказ;
+    - одиночная пара с dist <= 4 при 1 хеше хотя бы в одной галерее -> strong_phash_match;
+    - минимум 2 независимые пары с dist <= 8 -> strong_phash_match;
+    - 2 пары с dist=8..12 (min_dist=8 или min_dist=10, пар<=12: 2) -> отказ;
+    - 3 пары с dist <= 10, но min_dist > 6 -> отказ;
+    - минимум 3 независимые пары с dist <= 10 и min_dist <= 6 -> double_medium_phash_match;
     - далёкие хеши (dist > 12) -> отказ.
     """
     base_a1 = "0000000000000000"
     base_a2 = "ffff0000ffff0000"
+    base_a3 = "0f0f0f0f0f0f0f0f"
     distant_hash = "5555aaaa5555aaaa"
 
-    # 1. Граничный порог dist == 8 (1 пара) -> True
+    # 1a. Граничный порог dist == 8 (только 1 пара) -> False
     cand_dist_8 = _flip_lowest_bits(base_a1, 8)
     assert hamming_distance(base_a1, cand_dist_8) == 8
-    res_strong = are_galleries_matching([base_a1, distant_hash], [cand_dist_8])
-    assert bool(res_strong) is True
-    assert res_strong.is_match is True
-    assert res_strong.min_distance == 8
-    assert res_strong.strong_matches == 1
-    assert res_strong.reason == "strong_phash_match"
+    res_single_dist_8 = are_galleries_matching([base_a1, distant_hash], [cand_dist_8])
+    assert bool(res_single_dist_8) is False
+    assert res_single_dist_8.is_match is False
+    assert res_single_dist_8.min_distance == 8
+    assert res_single_dist_8.strong_matches == 1
+    assert res_single_dist_8.reason == "no_phash_match"
 
-    # 2. Только 1 пара с dist == 9 (> 8, но <= 12) -> False
+    # 1b. 1 пара с dist == 4, когда в одной из галерей всего 1 хеш -> True (strong_phash_match)
+    cand_dist_4 = _flip_lowest_bits(base_a1, 4)
+    assert hamming_distance(base_a1, cand_dist_4) == 4
+    res_single_photo_strong = are_galleries_matching([base_a1, distant_hash], [cand_dist_4])
+    assert bool(res_single_photo_strong) is True
+    assert res_single_photo_strong.is_match is True
+    assert res_single_photo_strong.min_distance == 4
+    assert res_single_photo_strong.strong_matches == 1
+    assert res_single_photo_strong.reason == "strong_phash_match"
+
+    # 1c. 2 независимые пары с dist <= 8 -> True (strong_phash_match)
+    cand_2_dist_8 = _flip_lowest_bits(base_a2, 8)
+    assert hamming_distance(base_a2, cand_2_dist_8) == 8
+    res_two_strong = are_galleries_matching([base_a1, base_a2], [cand_dist_8, cand_2_dist_8])
+    assert bool(res_two_strong) is True
+    assert res_two_strong.is_match is True
+    assert res_two_strong.min_distance == 8
+    assert res_two_strong.strong_matches == 2
+    assert res_two_strong.reason == "strong_phash_match"
+
+    # 2. Только 1 пара с dist == 9 -> False
     cand_dist_9 = _flip_lowest_bits(base_a1, 9)
     assert hamming_distance(base_a1, cand_dist_9) == 9
     res_single_medium = are_galleries_matching([base_a1], [cand_dist_9])
@@ -327,25 +358,56 @@ def test_are_galleries_matching_thresholds_and_distant_rejection():
     assert res_single_medium.strong_matches == 0
     assert res_single_medium.medium_matches == 1
 
-    # 3. Две разные пары с dist == 10 и dist == 12 -> True (правило 2x <= 12)
+    # 3a. Ложный кейс L7457: min_dist=8 и всего 2 пары <= 12 (dist=8 и dist=10) -> False
+    cand_2_dist_10 = _flip_lowest_bits(base_a2, 10)
+    assert hamming_distance(base_a2, cand_2_dist_10) == 10
+    res_two_pairs_min8 = are_galleries_matching([base_a1, base_a2], [cand_dist_8, cand_2_dist_10])
+    assert res_two_pairs_min8.is_match is False
+    assert res_two_pairs_min8.min_distance == 8
+    assert res_two_pairs_min8.reason == "no_phash_match"
+
+    # 3b. Ложный кейс L7416: min_dist=10 и 2 пары <= 12 (dist=10 и dist=12) -> False
     cand_1_dist_10 = _flip_lowest_bits(base_a1, 10)
     cand_2_dist_12 = _flip_lowest_bits(base_a2, 12)
     assert hamming_distance(base_a1, cand_1_dist_10) == 10
     assert hamming_distance(base_a2, cand_2_dist_12) == 12
+    res_two_pairs_min10 = are_galleries_matching([base_a1, base_a2], [cand_1_dist_10, cand_2_dist_12])
+    assert res_two_pairs_min10.is_match is False
+    assert res_two_pairs_min10.min_distance == 10
+    assert res_two_pairs_min10.reason == "no_phash_match"
 
+    # 3c. 3 пары с dist <= 10, но min_dist == 8 (> 6) -> False
+    cand_3_dist_9 = _flip_lowest_bits(base_a3, 9)
+    assert hamming_distance(base_a3, cand_3_dist_9) == 9
+    res_three_no_close = are_galleries_matching(
+        [base_a1, base_a2, base_a3],
+        [cand_dist_8, cand_2_dist_10, cand_3_dist_9],
+    )
+    assert res_three_no_close.is_match is False
+    assert res_three_no_close.min_distance == 8
+    assert res_three_no_close.medium_matches == 3
+    assert res_three_no_close.reason == "no_phash_match"
+
+    # 3d. 3 независимые пары с dist <= 10 и min_dist == 6 (<= 6) -> True (double_medium_phash_match)
+    cand_1_dist_6 = _flip_lowest_bits(base_a1, 6)
+    assert hamming_distance(base_a1, cand_1_dist_6) == 6
     matched_flag, metrics_dict = are_galleries_matching(
-        [base_a1, base_a2],
-        [cand_1_dist_10, cand_2_dist_12],
+        [base_a1, base_a2, base_a3],
+        [cand_1_dist_6, cand_2_dist_10, cand_3_dist_9],
     )
     assert matched_flag is True
-    assert metrics_dict["min_distance"] == 10
-    assert metrics_dict["strong_matches"] == 0
-    assert metrics_dict["medium_matches"] == 2
+    assert metrics_dict["min_distance"] == 6
+    assert metrics_dict["strong_matches"] == 1
+    assert metrics_dict["medium_matches"] == 3
     assert metrics_dict["reason"] == "double_medium_phash_match"
 
-    # 4. Две пары, где одна dist == 12, а вторая dist == 13 -> False
-    cand_2_dist_13 = _flip_lowest_bits(base_a2, 13)
-    res_one_over = are_galleries_matching([base_a1, base_a2], [cand_1_dist_10, cand_2_dist_13])
+    # 4. 3 пары, где одна dist == 6, вторая dist == 10, а третья dist == 11 (> 10) -> False
+    cand_3_dist_11 = _flip_lowest_bits(base_a3, 11)
+    assert hamming_distance(base_a3, cand_3_dist_11) == 11
+    res_one_over = are_galleries_matching(
+        [base_a1, base_a2, base_a3],
+        [cand_1_dist_6, cand_2_dist_10, cand_3_dist_11],
+    )
     assert res_one_over.is_match is False
 
     # 5. Далёкие хеши -> False
@@ -437,20 +499,23 @@ def test_audit_lazy_phash_fallback_relinks_item_and_logs_info(store, caplog):
 
     bytes_old_cover = _make_patterned_jpeg_bytes(400, 500, "diagonal_stripes")
     bytes_ai_cover = _make_patterned_jpeg_bytes(400, 500, "checker_blocks")
-    bytes_shared_inner = _make_patterned_jpeg_bytes(400, 500, "circle_target")
+    bytes_shared_inner_1 = _make_patterned_jpeg_bytes(400, 500, "circle_target")
+    bytes_shared_inner_2 = _make_patterned_jpeg_bytes(400, 500, "triangle_polygon")
 
     my_html = _make_apollo_html(
         "900",
         [
             "https://image.shafastatic.net/my_old_cover",
-            "https://image.shafastatic.net/shared_inner_photo",
+            "https://image.shafastatic.net/shared_inner_photo_1",
+            "https://image.shafastatic.net/shared_inner_photo_2",
         ],
     )
     relisted_donor_html = _make_apollo_html(
         "203",
         [
             "https://image.shafastatic.net/donor_new_ai_cover",
-            "https://image.shafastatic.net/shared_inner_photo",
+            "https://image.shafastatic.net/shared_inner_photo_1",
+            "https://image.shafastatic.net/shared_inner_photo_2",
         ],
     )
 
@@ -466,8 +531,10 @@ def test_audit_lazy_phash_fallback_relinks_item_and_logs_info(store, caplog):
             return _make_mock_http_response(200, content=bytes_old_cover, content_type="image/jpeg")
         if url == "https://image.shafastatic.net/donor_new_ai_cover":
             return _make_mock_http_response(200, content=bytes_ai_cover, content_type="image/jpeg")
-        if url == "https://image.shafastatic.net/shared_inner_photo":
-            return _make_mock_http_response(200, content=bytes_shared_inner, content_type="image/jpeg")
+        if url == "https://image.shafastatic.net/shared_inner_photo_1":
+            return _make_mock_http_response(200, content=bytes_shared_inner_1, content_type="image/jpeg")
+        if url == "https://image.shafastatic.net/shared_inner_photo_2":
+            return _make_mock_http_response(200, content=bytes_shared_inner_2, content_type="image/jpeg")
         raise AssertionError(f"Неожиданный сетевой запрос к отфильтрованному товару: {url}")
 
     checker = SoldChecker(profile_store=store, profile_scanner=mock_scanner)
@@ -492,8 +559,8 @@ def test_audit_lazy_phash_fallback_relinks_item_and_logs_info(store, caplog):
     relinked = updated_profile["203"]
     assert relinked["donor_state"] == "active"
     assert relinked["my_item_id"] == "900"
-    assert len(relinked.get("my_image_hashes", [])) == 2
-    assert len(relinked.get("donor_image_hashes", [])) == 2
+    assert len(relinked.get("my_image_hashes", [])) == 3
+    assert len(relinked.get("donor_image_hashes", [])) == 3
 
     found_phash_log = False
     for record in caplog.records:
@@ -772,7 +839,7 @@ def test_claimed_donor_duplicate_strong_phash_match_prevents_sold_without_overwr
 
     base_hash_1 = "abcdef0123456789"
     base_hash_2 = "fedcba9876543210"
-    strong_dup_hash = _flip_lowest_bits(base_hash_1, 6)
+    strong_dup_hash = _flip_lowest_bits(base_hash_1, 4)
 
     hash_map = {
         "https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/9600-kurtka-zimova-l": [
@@ -847,3 +914,702 @@ def test_claimed_donor_duplicate_strong_phash_match_prevents_sold_without_overwr
     assert len(sold_after_medium) == 1
     assert sold_after_medium[0]["donor_item_id"] == "600"
     assert store.load_profile(username)["600"]["donor_state"] == "sold_or_deleted"
+
+
+def test_spaced_multi_xl_sizes_parsed_without_matching_plain_xl():
+    """
+    Проверяет парсинг размеров с пробелом ('2 xl', '3 xl', '4 xl', '5 xl') и дефисом в слаге:
+    - '3 xl 54' определяется как 3xl ('xxxl'), а НЕ как 'xl';
+    - '4 xl' определяется как 4xl ('xxxxl'), а НЕ как 'xl';
+    - товары '3 xl 54' / '4 xl' не пересекаются и не совпадают с обычным 'xl'.
+    """
+    sizes_2xl = extract_item_sizes("Джемпер базовий 2 xl")
+    assert sizes_2xl == extract_item_sizes("2xl")
+    assert "xl" not in sizes_2xl
+
+    sizes_3xl = extract_item_sizes("Блузка базова 3 xl 54")
+    assert sizes_3xl == extract_item_sizes("3xl")
+    assert "xl" not in sizes_3xl
+
+    sizes_4xl = extract_item_sizes("Куртка зимова 4 xl")
+    assert sizes_4xl == extract_item_sizes("4xl")
+    assert "xl" not in sizes_4xl
+
+    sizes_5xl = extract_item_sizes("Пальто вовняне 5 xl")
+    assert sizes_5xl == extract_item_sizes("5xl")
+    assert "xl" not in sizes_5xl
+
+    item_3xl = {
+        "item_id": "701",
+        "url": "https://shafa.ua/uk/women/bluzy/701-bluzka-bazova-3-xl-54",
+        "title": "Блузка базова 3 xl 54",
+        "price": "400",
+    }
+    item_4xl = {
+        "item_id": "702",
+        "url": "https://shafa.ua/uk/women/bluzy/702-bluzka-bazova-4-xl",
+        "title": "Блузка базова 4 xl",
+        "price": "400",
+    }
+    item_plain_xl = {
+        "item_id": "703",
+        "url": "https://shafa.ua/uk/women/bluzy/703-bluzka-bazova-xl",
+        "title": "Блузка базова XL",
+        "price": "400",
+    }
+    item_compact_3xl = {
+        "item_id": "704",
+        "url": "https://shafa.ua/uk/women/bluzy/704-bluzka-bazova-3xl",
+        "title": "Блузка базова 3XL",
+        "price": "420",
+    }
+
+    assert is_phash_candidate_compatible(item_3xl, item_plain_xl) is False
+    assert is_phash_candidate_compatible(item_4xl, item_plain_xl) is False
+    assert is_phash_candidate_compatible(item_3xl, item_4xl) is False
+    assert is_phash_candidate_compatible(item_3xl, item_compact_3xl) is True
+
+    matched_xl, _score_xl, reason_xl = compare_items(item_3xl, item_plain_xl, mode="relist")
+    assert matched_xl is False
+    assert reason_xl == "different_sizes"
+
+
+def test_pass2_rejects_single_min_dist_8_pair_and_accepts_two_strong_pairs(store):
+    """
+    Проверяет усиленное правило Прохода 2 (занятые активные дубли донора):
+    - одиночная пара на границе min_dist=8 отсеивается (товар уходит в sold_or_deleted);
+    - 2+ сильные пары с dist <= 8 проходят проверку (товар остаётся active как подтверждённый дубль).
+    """
+    username = "elena_tet"
+    store.upsert_scanned_items(
+        username,
+        [
+            {
+                "item_id": "800",
+                "url": "https://shafa.ua/uk/women/platya/800-suknya-shovk-m",
+                "title": "Сукня шовк розмір M",
+                "price": "700",
+            },
+            {
+                "item_id": "801",
+                "url": "https://shafa.ua/uk/women/platya/801-suknya-vechirnya-m",
+                "title": "Сукня вечірня люкс M",
+                "price": "1200",
+            },
+        ],
+    )
+    store.mark_item_status(
+        username,
+        "800",
+        "published",
+        my_item_url="https://shafa.ua/uk/women/platya/9800-suknya-shovk-m",
+        my_item_id="9800",
+    )
+    store.mark_item_status(
+        username,
+        "801",
+        "published",
+        my_item_url="https://shafa.ua/uk/women/platya/9801-suknya-vechirnya-m",
+        my_item_id="9801",
+    )
+
+    live_donor_items = [
+        {
+            "item_id": "801",
+            "url": "https://shafa.ua/uk/women/platya/801-suknya-vechirnya-m",
+            "title": "Сукня вечірня люкс M",
+            "price": "1200",
+        },
+    ]
+    user_cabinet_items = [
+        {
+            "item_id": "9800",
+            "url": "https://shafa.ua/uk/women/platya/9800-suknya-shovk-m",
+            "title": "Сукня шовк розмір M",
+            "price": "850",
+        },
+        {
+            "item_id": "9801",
+            "url": "https://shafa.ua/uk/women/platya/9801-suknya-vechirnya-m",
+            "title": "Сукня вечірня люкс M",
+            "price": "1400",
+        },
+    ]
+
+    mock_scanner = MagicMock()
+    mock_scanner.scan_profile_items.return_value = live_donor_items
+    mock_scanner.scan_target_account_listings.return_value = user_cabinet_items
+
+    my_h1 = "0000000000000000"
+    my_h2 = "ffff0000ffff0000"
+
+    # Случай 1: только 1 сильная пара на границе min_dist=8, второе фото далёкое (dist=24) -> ОТСЕВ
+    cand_single_dist_8 = _flip_lowest_bits(my_h1, 8)
+    cand_far = _flip_lowest_bits(my_h2, 24)
+    assert hamming_distance(my_h1, cand_single_dist_8) == 8
+    assert hamming_distance(my_h2, cand_far) == 24
+
+    current_cand_hashes = [cand_single_dist_8, cand_far]
+
+    def mock_hash_fetcher(url: str) -> list[str]:
+        if "9800" in url:
+            return [my_h1, my_h2]
+        if "801" in url:
+            return list(current_cand_hashes)
+        return []
+
+    checker = SoldChecker(
+        profile_store=store,
+        profile_scanner=mock_scanner,
+        gallery_hash_fetcher=mock_hash_fetcher,
+    )
+
+    sold_single_pair = checker.audit_donor_profile(username, driver=MagicMock())
+    assert len(sold_single_pair) == 1
+    assert sold_single_pair[0]["donor_item_id"] == "800"
+    assert store.load_profile(username)["800"]["donor_state"] == "sold_or_deleted"
+
+    # Случай 2: 2 сильные пары (dist=7 и dist=8 <= 8) -> ПРОХОДИТ Проход 2, товар остаётся active
+    cand_strong_1 = _flip_lowest_bits(my_h1, 7)
+    cand_strong_2 = _flip_lowest_bits(my_h2, 8)
+    assert hamming_distance(my_h1, cand_strong_1) == 7
+    assert hamming_distance(my_h2, cand_strong_2) == 8
+    store.save_donor_image_hashes(username, "801", [cand_strong_1, cand_strong_2])
+
+    mock_scanner.scan_target_account_listings.reset_mock()
+    sold_two_strong = checker.audit_donor_profile(username, driver=MagicMock())
+    assert sold_two_strong == []
+    mock_scanner.scan_target_account_listings.assert_not_called()
+
+    reloaded = store.load_profile(username)
+    assert reloaded["800"]["donor_state"] == "active"
+    assert reloaded["800"]["my_item_id"] == "9800"
+    assert reloaded["801"]["my_item_id"] == "9801"
+
+
+def test_audit_progress_callback_stages_pulse_logs_and_batch_cache_flush(store, caplog):
+    """
+    Проверяет:
+    - вызов progress_callback по этапам (0–35% скан донора, 35–85% pHash с текстом 'Фото-аудит (pHash): i/total...',
+      85–100% скан /my/clothes);
+    - INFO-логи старта фото-аудита, пульса каждые 5 товаров и батчевого сброса кэша (по 15 карточек + остаток в finally).
+    """
+    username = "elena_tet"
+    scanned_seed = []
+    idx = 1
+    while idx <= 6:
+        item_id = str(1000 + idx)
+        scanned_seed.append(
+            {
+                "item_id": item_id,
+                "url": f"https://shafa.ua/uk/women/platya/{item_id}-suknya-test-{idx}-m",
+                "title": f"Сукня тестова модель {idx} розмір M",
+                "price": "500",
+            }
+        )
+        idx += 1
+
+    # Ещё один активный товар, чтобы каталог донора не был пустым и не сработал ratio-guard
+    scanned_seed.append(
+        {
+            "item_id": "1999",
+            "url": "https://shafa.ua/uk/women/platya/1999-suknya-bazova-aktivna-m",
+            "title": "Сукня базова активна M",
+            "price": "500",
+        }
+    )
+    store.upsert_scanned_items(username, scanned_seed)
+
+    for entry in scanned_seed:
+        e_id = entry["item_id"]
+        store.mark_item_status(
+            username,
+            e_id,
+            "published",
+            my_item_url=f"https://shafa.ua/uk/women/platya/9{e_id}-my-suknya-m",
+            my_item_id=f"9{e_id}",
+        )
+
+    # На витрине донора: #1999 активен + 17 новых свободных карточек платьев размера M (для проверки батча 15 + 2)
+    live_donor_items = [
+        {
+            "item_id": "1999",
+            "url": "https://shafa.ua/uk/women/platya/1999-suknya-bazova-aktivna-m",
+            "title": "Сукня базова активна M",
+            "price": "500",
+        }
+    ]
+    cand_idx = 1
+    while cand_idx <= 17:
+        c_id = str(2000 + cand_idx)
+        live_donor_items.append(
+            {
+                "item_id": c_id,
+                "url": f"https://shafa.ua/uk/women/platya/{c_id}-novinka-kolekciya-{cand_idx}-m",
+                "title": f"Новинка колекція люкс {cand_idx} розмір M",
+                "price": "1100",
+            }
+        )
+        cand_idx += 1
+
+    user_cabinet_items = []
+    for entry in scanned_seed:
+        e_id = entry["item_id"]
+        user_cabinet_items.append(
+            {
+                "item_id": f"9{e_id}",
+                "url": f"https://shafa.ua/uk/women/platya/9{e_id}-my-suknya-m",
+                "title": entry["title"],
+                "price": "650",
+            }
+        )
+
+    def fake_scan_profile_items(_user, _driver, progress_callback=None):
+        if progress_callback:
+            progress_callback(10, 1)
+        return live_donor_items
+
+    mock_scanner = MagicMock()
+    mock_scanner.scan_profile_items.side_effect = fake_scan_profile_items
+    mock_scanner.scan_target_account_listings.return_value = user_cabinet_items
+
+    # Все хеши заведомо далёкие друг от друга (по 16+ бит разницы), чтобы ни одна пара не совпала
+    distinct_hashes = [
+        "0000000000000000",
+        "00000000ffffffff",
+        "ffffffff00000000",
+        "ffffffffffffffff",
+        "0f0f0f0f0f0f0f0f",
+        "f0f0f0f0f0f0f0f0",
+        "3333333333333333",
+        "cccccccccccccccc",
+        "5555555555555555",
+        "aaaaaaaaaaaaaaaa",
+        "00ff00ff00ff00ff",
+        "ff00ff00ff00ff00",
+        "0f0f0f0ff0f0f0f0",
+        "f0f0f0f00f0f0f0f",
+        "3333cccc3333cccc",
+        "cccc3333cccc3333",
+        "5555aaaa5555aaaa",
+        "aaaa5555aaaa5555",
+        "123456789abcdef0",
+        "fedcba9876543210",
+        "0000ffff0000ffff",
+        "ffff0000ffff0000",
+        "3c3c3c3c3c3c3c3c",
+        "c3c3c3c3c3c3c3c3",
+        "6969696969696969",
+        "9696969696969696",
+    ]
+    url_to_hash = {}
+    hash_cursor = 0
+
+    def mock_hash_fetcher(url: str) -> list[str]:
+        nonlocal hash_cursor
+        if url not in url_to_hash:
+            chosen = distinct_hashes[hash_cursor % len(distinct_hashes)]
+            hash_cursor += 1
+            url_to_hash[url] = chosen
+        return [url_to_hash[url]]
+
+    progress_events = []
+
+    def record_progress(msg: str, frac: float):
+        progress_events.append((msg, frac))
+
+    checker = SoldChecker(
+        profile_store=store,
+        profile_scanner=mock_scanner,
+        gallery_hash_fetcher=mock_hash_fetcher,
+    )
+
+    with caplog.at_level(logging.INFO, logger="shafa_logger"):
+        results = checker.audit_donor_profile(
+            username,
+            driver=MagicMock(),
+            progress_callback=record_progress,
+        )
+
+    assert len(results) == 6
+    assert len(progress_events) > 0
+
+    # Проверяем монотонность прогресса и распределение этапов (0-35%, 35-85%, 85-100%)
+    prev_frac = 0.0
+    has_donor_stage = False
+    has_phash_stage = False
+    has_cabinet_stage = False
+    seen_phash_steps = []
+
+    for msg, frac in progress_events:
+        assert 0.0 <= frac <= 1.0
+        assert frac >= prev_frac - 1e-9
+        prev_frac = frac
+
+        if 0.0 < frac < 0.35:
+            has_donor_stage = True
+        if msg.startswith("Фото-аудит (pHash):"):
+            has_phash_stage = True
+            seen_phash_steps.append(msg)
+            assert 0.35 <= frac <= 0.85 + 1e-9
+        if "/my/clothes" in msg and frac >= 0.85:
+            has_cabinet_stage = True
+
+    assert has_donor_stage is True
+    assert has_phash_stage is True
+    assert has_cabinet_stage is True
+    assert "Фото-аудит (pHash): 1/6..." in seen_phash_steps
+    assert "Фото-аудит (pHash): 6/6..." in seen_phash_steps
+    assert progress_events[-1][1] == 1.0
+
+    # Проверяем живые INFO-логи: старт, пульс 5/6 и батчевую запись кэша (+15 и остаток +3 в finally, с учётом #1999)
+    has_start_log = False
+    has_pulse_log = False
+    has_batch_15_log = False
+    has_remainder_log = False
+
+    for rec in caplog.records:
+        if "🖼️ Старт фото-аудиту (pHash): 6 товарів..." in rec.message:
+            has_start_log = True
+        if "🖼️ Фото-аудит (pHash): перевірено 5/6..." in rec.message:
+            has_pulse_log = True
+        if "💾 Закешовано фото донора: +15 карток" in rec.message:
+            has_batch_15_log = True
+        if "💾 Закешовано фото донора: +3 карток" in rec.message:
+            has_remainder_log = True
+
+    assert has_start_log is True
+    assert has_pulse_log is True
+    assert has_batch_15_log is True
+    assert has_remainder_log is True
+
+    # Убеждаемся, что все 17 новых карточек и #1999 реально сохранены в JSON на диске
+    assert store.get_donor_image_hashes(username, "2001") is not None
+    assert store.get_donor_image_hashes(username, "2017") is not None
+    assert store.get_donor_image_hashes(username, "1999") is not None
+
+
+def test_real_jeans_pair_south_vs_simply_be_rejected_in_pass1_and_pass2(store):
+    """
+    Регресійний тест на реальних pHash-галереях із data/sync_profiles/lybuch.json:
+    - Моя картка #216931865 (старий ID донора #216649350, South темно-сині XXXL/4XL):
+      https://shafa.ua/uk/women/shtany/dzhinsy/216931865-dzhinsi-zhinochi-south-temno-sini-rozmir-xxxl-4xl-bavovna-z
+    - Чужа картка донора #225956651 (Simply Be сині XXXL):
+      https://shafa.ua/uk/item/225956651-dzhinsi-zhinochi-simply-be-sini-xxxl-bavovna-stryaych-koriguyuchi
+
+    Ці дві різні пари джинсів дають рівно 1 випадкову пару з min_dist=8 (пар<=8: 1, пар<=12: 1).
+    Перевіряємо, що:
+    1) are_galleries_matching відхиляє цю пару (is_match is False);
+    2) Прохід 1 (вільний кандидат) НЕ переприв'язує #216649350 на #225956651;
+    3) Прохід 2 (зайнятий кандидат) НЕ зараховує #225956651 як дубль;
+    4) кейс із >= 2 сильними парами (dist <= 8) продовжує успішно спрацьовувати в Проході 1 і Проході 2.
+    """
+    my_south_hashes = [
+        "e443b41f4be2e2e1",
+        "bcf3cb98928b9a88",
+        "bcb2c3c8c25bc3ca",
+        "bb00db9699c2cbc5",
+        "978ae990e8ed92c9",
+        "8aab9d79951a918e",
+        "a0cdcf7c3ef007c0",
+        "d56a0ab515d44f6a",
+    ]
+    donor_simply_be_hashes = [
+        "b93687e8c8e492cb",
+        "bc32c3cdd2cb83c8",
+        "e96696c996ca86d8",
+        "f98e91a691e699a4",
+        "cc93d1cccc8cb3cc",
+        "eacdd4c801b91b1f",
+        "8e0d3b30c2ccde79",
+        "a148d7d6f4f3200f",
+    ]
+
+    # 1. Пряма перевірка are_galleries_matching
+    direct_res = are_galleries_matching(my_south_hashes, donor_simply_be_hashes)
+    assert direct_res.is_match is False
+    assert direct_res.min_distance == 8
+    assert direct_res.strong_matches == 1
+    assert direct_res.medium_matches == 1
+    assert direct_res.reason == "no_phash_match"
+
+    username = "lybuch"
+    tracked_south = {
+        "item_id": "216649350",
+        "url": "https://shafa.ua/uk/item/216649350-dzhinsi-zhinochi-south-temno-sini-rozmir-xxxl-4xl-bavovna-z",
+        "title": "dzhinsi zhinochi south temno sini rozmir xxxl 4xl bavovna z",
+        "price": "650",
+        "status": "published",
+        "my_item_id": "216931865",
+        "my_item_url": "https://shafa.ua/uk/women/shtany/dzhinsy/216931865-dzhinsi-zhinochi-south-temno-sini-rozmir-xxxl-4xl-bavovna-z",
+        "my_image_hashes": list(my_south_hashes),
+    }
+    donor_simply_be = {
+        "item_id": "225956651",
+        "url": "https://shafa.ua/uk/item/225956651-dzhinsi-zhinochi-simply-be-sini-xxxl-bavovna-stryaych-koriguyuchi",
+        "title": "Джинси жіночі simply be сині xxxl бавовна стрейч коригуючі",
+        "price": "650",
+        "donor_image_hashes": list(donor_simply_be_hashes),
+    }
+
+    checker = SoldChecker(
+        profile_store=store,
+        profile_scanner=MagicMock(),
+        gallery_hash_fetcher=lambda _url: [],
+    )
+
+    # 2. Прохід 1: вільний кандидат #225956651 НЕ переприв'язується
+    pass1_candidate, pass1_metrics = checker.find_relisted_donor_item_by_phash(
+        username=username,
+        tracked_item=dict(tracked_south),
+        live_donor_items=[dict(donor_simply_be)],
+        claimed_ids=set(),
+        prehydrated=True,
+    )
+    assert pass1_candidate is None
+    assert pass1_metrics is None
+
+    # 3. Прохід 2: зайнятий кандидат #225956651 НЕ зараховується як дубль
+    pass2_candidate, pass2_metrics = checker.find_relisted_donor_item_by_phash(
+        username=username,
+        tracked_item=dict(tracked_south),
+        live_donor_items=[dict(donor_simply_be)],
+        claimed_ids={"225956651"},
+        prehydrated=True,
+    )
+    assert pass2_candidate is None
+    assert pass2_metrics is None
+
+    # 4. Позитивний контроль: >= 2 сильні пари (dist <= 8) успішно спрацьовують у Проході 1 та Проході 2
+    true_relist_hashes = [
+        _flip_lowest_bits(my_south_hashes[0], 6),
+        _flip_lowest_bits(my_south_hashes[1], 8),
+        "0000000000000000",
+    ]
+    donor_true_relist = {
+        "item_id": "229999999",
+        "url": "https://shafa.ua/uk/item/229999999-dzhinsi-zhinochi-south-xxxl-4xl",
+        "title": "Джинси жіночі south темно-сині xxxl 4xl",
+        "price": "680",
+        "donor_image_hashes": true_relist_hashes,
+    }
+
+    pass1_ok_cand, pass1_ok_metrics = checker.find_relisted_donor_item_by_phash(
+        username=username,
+        tracked_item=dict(tracked_south),
+        live_donor_items=[dict(donor_simply_be), dict(donor_true_relist)],
+        claimed_ids=set(),
+        prehydrated=True,
+    )
+    assert pass1_ok_cand is not None
+    assert pass1_ok_cand["item_id"] == "229999999"
+    assert pass1_ok_cand["is_claimed_duplicate"] is False
+    assert pass1_ok_metrics.is_match is True
+    assert pass1_ok_metrics.strong_matches == 2
+    assert pass1_ok_metrics.reason == "strong_phash_match"
+
+    pass2_ok_cand, pass2_ok_metrics = checker.find_relisted_donor_item_by_phash(
+        username=username,
+        tracked_item=dict(tracked_south),
+        live_donor_items=[dict(donor_simply_be), dict(donor_true_relist)],
+        claimed_ids={"225956651", "229999999"},
+        prehydrated=True,
+    )
+    assert pass2_ok_cand is not None
+    assert pass2_ok_cand["item_id"] == "229999999"
+    assert pass2_ok_cand["is_claimed_duplicate"] is True
+    assert pass2_ok_metrics.is_match is True
+    assert pass2_ok_metrics.strong_matches == 2
+    assert pass2_ok_metrics.reason == "strong_phash_match"
+
+
+def test_gender_conflict_prefilter_blocks_male_vs_female_before_phash(store):
+    """
+    Проверяет фильтр конфликта пола в matching.py / SoldChecker:
+    - чоловічі джинси vs жіночі джинси блокируются ещё на этапе предфильтра (до скачивания фото и pHash);
+    - унісекс / unisex и неуказанный пол не блокируют сопоставление;
+    - одинаковый пол (male vs male, female vs female) разрешён.
+    """
+    assert detect_gender("Джинси чоловічі H&M сині XL") == "male"
+    assert detect_gender("https://shafa.ua/uk/men/shtany-i-shorty/dzhinsy/123-dzhinsi-cholovichi") == "male"
+    assert detect_gender("Мужские брюки черные 2XL") == "male"
+    assert detect_gender("https://shafa.ua/uk/item/123-muzhskie-shtany") == "male"
+
+    assert detect_gender("Жіночі джинси River Island сині XL") == "female"
+    assert detect_gender("https://shafa.ua/uk/women/shtany/dzhinsy/456-dzhinsi-zhinochi") == "female"
+    assert detect_gender("Женские брюки серые XXL") == "female"
+    assert detect_gender("https://shafa.ua/uk/item/456-zhenskie-shtany") == "female"
+
+    assert detect_gender("Джинси унісекс сині XL") is None
+    assert detect_gender("https://shafa.ua/uk/item/789-dzhinsi-unisex-xl") is None
+    assert detect_gender("Джинси базові сині XL") is None
+
+    male_jeans = {
+        "item_id": "213992295",
+        "url": "https://shafa.ua/uk/item/213992295-dzhinsi-cholovichi-hm-sini-xl-bavovna",
+        "title": "Джинси чоловічі H&M сині XL бавовна",
+        "my_item_url": "https://shafa.ua/uk/men/shtany-i-shorty/dzhinsy/214049400-dzhinsi-cholovichi-hm-sini-xl",
+        "my_item_id": "214049400",
+    }
+    female_jeans = {
+        "item_id": "224050466",
+        "url": "https://shafa.ua/uk/item/224050466-zhinochi-dzhinsi-river-island-sini-xl-koton",
+        "title": "Жіночі джинси River Island сині XL котон",
+    }
+    unisex_jeans = {
+        "item_id": "224050467",
+        "url": "https://shafa.ua/uk/item/224050467-dzhinsi-unisex-sini-xl",
+        "title": "Джинси унісекс сині XL",
+    }
+    unspecified_jeans = {
+        "item_id": "224050468",
+        "url": "https://shafa.ua/uk/item/224050468-dzhinsi-sini-xl-denim",
+        "title": "Джинси сині XL denim",
+    }
+    male_jeans_candidate = {
+        "item_id": "224050469",
+        "url": "https://shafa.ua/uk/item/224050469-dzhinsi-cholovichi-sini-xl",
+        "title": "Джинси чоловічі сині XL",
+    }
+
+    assert detect_item_gender(male_jeans) == "male"
+    assert detect_item_gender(female_jeans) == "female"
+    assert detect_item_gender(unisex_jeans) is None
+    assert detect_item_gender(unspecified_jeans) is None
+
+    # Конфликт male vs female и female vs male -> блокировка
+    assert is_phash_candidate_compatible(male_jeans, female_jeans) is False
+    assert is_phash_candidate_compatible(female_jeans, male_jeans) is False
+
+    # Разрешённые комбинации: unisex, неуказанный пол, одинаковый пол
+    assert is_phash_candidate_compatible(male_jeans, unisex_jeans) is True
+    assert is_phash_candidate_compatible(female_jeans, unisex_jeans) is True
+    assert is_phash_candidate_compatible(male_jeans, unspecified_jeans) is True
+    assert is_phash_candidate_compatible(female_jeans, unspecified_jeans) is True
+    assert is_phash_candidate_compatible(male_jeans, male_jeans_candidate) is True
+
+    # Убеждаемся, что SoldChecker отсекает конфликт пола ДО скачивания фото и pHash
+    fetch_calls = []
+
+    def spy_hash_fetcher(url: str) -> list[str]:
+        fetch_calls.append(url)
+        return ["0000000000000000", "ffff0000ffff0000"]
+
+    checker = SoldChecker(
+        profile_store=store,
+        profile_scanner=MagicMock(),
+        gallery_hash_fetcher=spy_hash_fetcher,
+    )
+
+    matched_cand, matched_metrics = checker.find_relisted_donor_item_by_phash(
+        username="lybuch",
+        tracked_item=dict(male_jeans),
+        live_donor_items=[dict(female_jeans)],
+        claimed_ids=set(),
+        prehydrated=True,
+    )
+    assert matched_cand is None
+    assert matched_metrics is None
+    assert fetch_calls == []
+
+
+def test_audit_ignored_item_is_skipped_without_sold_or_phash(store, caplog):
+    """
+    Проверяет флаг audit_ignored=True в SoldChecker.audit_donor_profile:
+    - запись с audit_ignored=True, даже если её ID отсутствует на витрине донора,
+      полностью пропускается аудитом;
+    - не запускается текстовый поиск перевыставлений и pHash (0 обращений к gallery_hash_fetcher);
+    - запись не попадает в список sold и её текущий статус/donor_state не изменяются;
+    - в логах аудита выводится количество записей, пропущенных по audit_ignored.
+    """
+    username = "lybuch"
+    store.upsert_scanned_items(
+        username,
+        [
+            {
+                "item_id": "8001",
+                "url": "https://shafa.ua/uk/women/platya/8001-suknya-aktivna-m",
+                "title": "Сукня активна розмір M",
+                "price": "500",
+            },
+            {
+                "item_id": "8002",
+                "url": "https://shafa.ua/uk/women/platya/8002-suknya-zamorozhena-m",
+                "title": "Сукня заморожена розмір M",
+                "price": "450",
+            },
+        ],
+    )
+    store.mark_item_status(
+        username,
+        "8001",
+        "published",
+        my_item_url="https://shafa.ua/uk/women/platya/98001-suknya-aktivna-m",
+        my_item_id="98001",
+    )
+    store.mark_item_status(
+        username,
+        "8002",
+        "published",
+        my_item_url="https://shafa.ua/uk/women/platya/98002-suknya-zamorozhena-m",
+        my_item_id="98002",
+    )
+
+    # Выставляем audit_ignored=True и исходный donor_state="sold_or_deleted" на записи #8002
+    profile_data = store.load_profile(username)
+    profile_data["8002"]["donor_state"] = "sold_or_deleted"
+    profile_data["8002"]["audit_ignored"] = True
+    store.save_profile(username, profile_data)
+
+    # На витрине донора активна только #8001 и посторонняя #8099 (а #8002 отсутствует)
+    live_donor_items = [
+        {
+            "item_id": "8001",
+            "url": "https://shafa.ua/uk/women/platya/8001-suknya-aktivna-m",
+            "title": "Сукня активна розмір M",
+            "price": "500",
+        },
+        {
+            "item_id": "8099",
+            "url": "https://shafa.ua/uk/women/platya/8099-suknya-nova-m",
+            "title": "Сукня нова розмір M",
+            "price": "650",
+        },
+    ]
+
+    mock_scanner = MagicMock()
+    mock_scanner.scan_profile_items.return_value = live_donor_items
+
+    fetch_calls = []
+
+    def spy_hash_fetcher(url: str) -> list[str]:
+        fetch_calls.append(url)
+        return ["0000000000000000", "ffff0000ffff0000"]
+
+    checker = SoldChecker(
+        profile_store=store,
+        profile_scanner=mock_scanner,
+        gallery_hash_fetcher=spy_hash_fetcher,
+    )
+
+    with caplog.at_level(logging.INFO, logger="shafa_logger"), \
+         patch.object(checker, "find_relisted_donor_item", wraps=checker.find_relisted_donor_item) as spy_text_search:
+        sold_results = checker.audit_donor_profile(username, driver=MagicMock())
+
+    assert sold_results == []
+    assert fetch_calls == []
+    spy_text_search.assert_not_called()
+    mock_scanner.scan_target_account_listings.assert_not_called()
+
+    updated_profile = store.load_profile(username)
+    assert updated_profile["8002"]["status"] == "published"
+    assert updated_profile["8002"]["donor_state"] == "sold_or_deleted"
+    assert updated_profile["8002"]["audit_ignored"] is True
+    assert updated_profile["8001"]["donor_state"] == "active"
+
+    found_ignored_log = False
+    for record in caplog.records:
+        if "audit_ignored" in record.message and "1" in record.message:
+            found_ignored_log = True
+            break
+    assert found_ignored_log is True

@@ -3,7 +3,6 @@ from src.config import (
     AUDIT_MIN_TRACKED_FOR_RATIO_GUARD,
     PHASH_STRONG_DISTANCE_THRESHOLD,
 )
-from src.scraper.image_downloader import create_retry_session
 from src.scraper.profile_scanner import ProfileScanner
 from src.sync.matching import (
     detect_item_garment_type,
@@ -15,8 +14,12 @@ from src.utils.image_hash_utils import (
     GalleryMatchResult,
     are_galleries_matching,
     get_gallery_phashes,
+    get_shared_http_session,
 )
 from src.utils.logger import logger
+
+PHASH_CACHE_FLUSH_BATCH_SIZE = 15
+PHASH_PROGRESS_PULSE_STEP = 5
 
 
 def _has_non_empty_my_item_id(entry: dict) -> bool:
@@ -29,6 +32,15 @@ def _has_non_empty_my_item_id(entry: dict) -> bool:
     if str(raw_my_id).strip() == "":
         return False
     return True
+
+
+def _is_audit_ignored(entry: dict) -> bool:
+    """Проверяет, исключена ли запись профиля из аудита флагом audit_ignored."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("audit_ignored") is True:
+        return True
+    return False
 
 
 class SoldChecker:
@@ -61,6 +73,81 @@ class SoldChecker:
             return []
         return get_gallery_phashes(target_url, session=session)
 
+    def _hydrate_cached_donor_hashes(self, username: str, live_donor_items: list[dict]) -> bool:
+        """Однократно подгружает уже закэшированные в JSON хеши донора в карточки live_donor_items."""
+        if not live_donor_items:
+            return False
+
+        if not (
+            hasattr(self.profile_store, "_load_raw_profile_json")
+            and hasattr(self.profile_store, "_split_raw_profile_data")
+        ):
+            return False
+
+        raw_data = self.profile_store._load_raw_profile_json(username)
+        items_map, donor_cache = self.profile_store._split_raw_profile_data(raw_data)
+
+        for live_item in live_donor_items:
+            if not isinstance(live_item, dict):
+                continue
+            existing_inline = live_item.get("donor_image_hashes")
+            if isinstance(existing_inline, list) and len(existing_inline) > 0:
+                continue
+
+            cand_id = str(live_item.get("item_id", "") or "")
+            if not cand_id:
+                continue
+
+            resolved_hashes = None
+            stored_entry = items_map.get(cand_id)
+            if isinstance(stored_entry, dict):
+                entry_hashes = stored_entry.get("donor_image_hashes")
+                if isinstance(entry_hashes, list) and len(entry_hashes) > 0:
+                    resolved_hashes = list(entry_hashes)
+
+            if not resolved_hashes:
+                cached_hashes = donor_cache.get(cand_id)
+                if isinstance(cached_hashes, list) and len(cached_hashes) > 0:
+                    resolved_hashes = list(cached_hashes)
+
+            if resolved_hashes:
+                live_item["donor_image_hashes"] = resolved_hashes
+
+        return True
+
+    def _flush_pending_donor_hashes(self, username: str, pending_donor_hashes: dict) -> int:
+        """Сохраняет накопленный батч новых pHash карточек донора в JSON профиля одним обращением к диску."""
+        if not pending_donor_hashes:
+            return 0
+
+        flushed_count = len(pending_donor_hashes)
+        if (
+            hasattr(self.profile_store, "_load_raw_profile_json")
+            and hasattr(self.profile_store, "_split_raw_profile_data")
+            and hasattr(self.profile_store, "save_profile")
+        ):
+            raw_data = self.profile_store._load_raw_profile_json(username)
+            items_map, donor_cache = self.profile_store._split_raw_profile_data(raw_data)
+            for donor_id, hashes in pending_donor_hashes.items():
+                if not hashes:
+                    continue
+                key_id = str(donor_id)
+                if key_id in items_map:
+                    items_map[key_id]["donor_image_hashes"] = list(hashes)
+                    if key_id in donor_cache:
+                        donor_cache.pop(key_id, None)
+                else:
+                    donor_cache[key_id] = list(hashes)
+            self.profile_store.save_profile(username, items_map, donor_hash_cache=donor_cache)
+        else:
+            for donor_id, hashes in pending_donor_hashes.items():
+                if hashes:
+                    self.profile_store.save_donor_image_hashes(username, str(donor_id), list(hashes))
+
+        pending_donor_hashes.clear()
+        logger.info(f"💾 Закешовано фото донора: +{flushed_count} карток")
+        return flushed_count
+
     def select_phash_candidates(
         self,
         username: str,
@@ -68,6 +155,7 @@ class SoldChecker:
         live_donor_items: list[dict],
         claimed_ids: set = None,
         only_claimed: bool = False,
+        prehydrated: bool = False,
     ) -> list[dict]:
         """
         Отбирает кандидатов среди активных товаров донора
@@ -109,8 +197,11 @@ class SoldChecker:
             inline_hashes = candidate.get("donor_image_hashes")
             if isinstance(inline_hashes, list) and len(inline_hashes) > 0:
                 has_cached_hashes = True
-            elif self.profile_store.get_donor_image_hashes(username, cand_id):
-                has_cached_hashes = True
+            elif not prehydrated:
+                stored_hashes = self.profile_store.get_donor_image_hashes(username, cand_id)
+                if stored_hashes:
+                    candidate["donor_image_hashes"] = list(stored_hashes)
+                    has_cached_hashes = True
 
             if has_cached_hashes:
                 cached_candidates.append(candidate)
@@ -137,15 +228,21 @@ class SoldChecker:
         candidate: dict,
         session=None,
         transient_failed_ids: set = None,
+        pending_donor_hashes: dict = None,
+        prehydrated: bool = False,
     ) -> list[str]:
-        """Возвращает pHash галереи кандидата донора из JSON-кэша или скачивает и кэширует их."""
+        """Возвращает pHash галереи кандидата донора из кэша или скачивает и накапливает их в батче."""
         cand_id = str(candidate.get("item_id", "") or "")
         if not cand_id:
             return []
 
         cand_hashes = candidate.get("donor_image_hashes")
         if not isinstance(cand_hashes, list) or len(cand_hashes) == 0:
-            cand_hashes = self.profile_store.get_donor_image_hashes(username, cand_id)
+            if not prehydrated:
+                stored_hashes = self.profile_store.get_donor_image_hashes(username, cand_id)
+                if stored_hashes:
+                    cand_hashes = list(stored_hashes)
+                    candidate["donor_image_hashes"] = cand_hashes
 
         if not cand_hashes:
             if transient_failed_ids is not None and cand_id in transient_failed_ids:
@@ -159,7 +256,12 @@ class SoldChecker:
             if fetched_cand_hashes:
                 cand_hashes = list(fetched_cand_hashes)
                 candidate["donor_image_hashes"] = cand_hashes
-                self.profile_store.save_donor_image_hashes(username, cand_id, cand_hashes)
+                if pending_donor_hashes is not None:
+                    pending_donor_hashes[cand_id] = cand_hashes
+                    if len(pending_donor_hashes) >= PHASH_CACHE_FLUSH_BATCH_SIZE:
+                        self._flush_pending_donor_hashes(username, pending_donor_hashes)
+                else:
+                    self.profile_store.save_donor_image_hashes(username, cand_id, cand_hashes)
             else:
                 if transient_failed_ids is not None:
                     transient_failed_ids.add(cand_id)
@@ -175,14 +277,18 @@ class SoldChecker:
         claimed_ids: set = None,
         session=None,
         transient_failed_ids: set = None,
+        pending_donor_hashes: dict = None,
+        prehydrated: bool = False,
     ) -> tuple[dict | None, GalleryMatchResult | None]:
         """
         Ленивый fallback-поиск перевыставления по pHash галереи фотографий.
-        1. Сначала ищет среди свободных совместимых кандидатов донора (порог <= 8 или 2x <= 12).
+        1. Сначала ищет среди свободных совместимых кандидатов донора:
+           strong_phash_match (минимум 2 пары с dist <= PHASH_STRONG_DISTANCE_THRESHOLD
+           или 1 пара с dist <= 4, если в одной из галерей 1 фото) либо double_medium_phash_match (2x <= 12).
         2. Если среди свободных совпадений нет — делает второй проход по уже занятым активным
-           совместимым кандидатам донора, но строго по порогу strong_phash_match
-           (min_distance <= PHASH_STRONG_DISTANCE_THRESHOLD), помечая результат флагом is_claimed_duplicate.
-        Кэширует my_image_hashes и donor_image_hashes в JSON профиля.
+           совместимым кандидатам донора по тому же строгому strong_phash_match,
+           помечая результат флагом is_claimed_duplicate.
+        Кэширует my_image_hashes и батчами сохраняет donor_image_hashes в JSON профиля.
         """
         if not tracked_item or not live_donor_items:
             return None, None
@@ -193,6 +299,7 @@ class SoldChecker:
             live_donor_items=live_donor_items,
             claimed_ids=claimed_ids,
             only_claimed=False,
+            prehydrated=prehydrated,
         )
         claimed_candidates = self.select_phash_candidates(
             username=username,
@@ -200,6 +307,7 @@ class SoldChecker:
             live_donor_items=live_donor_items,
             claimed_ids=claimed_ids,
             only_claimed=True,
+            prehydrated=prehydrated,
         )
         if not free_candidates and not claimed_candidates:
             return None, None
@@ -223,49 +331,65 @@ class SoldChecker:
             if item_id:
                 self.profile_store.save_my_image_hashes(username, item_id, my_hashes)
 
-        # Проход 1: свободные совместимые кандидаты донора (перепривязка при <= 8 или 2x <= 12)
-        for candidate in free_candidates:
-            cand_hashes = self._resolve_donor_candidate_hashes(
-                username=username,
-                candidate=candidate,
-                session=session,
-                transient_failed_ids=transient_failed_ids,
-            )
-            if not cand_hashes:
-                continue
+        owns_pending_batch = False
+        active_pending_hashes = pending_donor_hashes
+        if active_pending_hashes is None:
+            active_pending_hashes = {}
+            owns_pending_batch = True
 
-            match_result = are_galleries_matching(my_hashes, cand_hashes)
-            if match_result.is_match:
-                matched_candidate = dict(candidate)
-                matched_candidate["donor_image_hashes"] = list(cand_hashes)
-                matched_candidate["is_claimed_duplicate"] = False
-                return matched_candidate, match_result
+        try:
+            # Проход 1: свободные совместимые кандидаты донора (строгий strong_phash_match или 2x <= 12)
+            for candidate in free_candidates:
+                cand_hashes = self._resolve_donor_candidate_hashes(
+                    username=username,
+                    candidate=candidate,
+                    session=session,
+                    transient_failed_ids=transient_failed_ids,
+                    pending_donor_hashes=active_pending_hashes,
+                    prehydrated=prehydrated,
+                )
+                if not cand_hashes:
+                    continue
 
-        # Проход 2: занятые активные совместимые кандидаты донора (только строгий strong_phash_match)
-        for candidate in claimed_candidates:
-            cand_hashes = self._resolve_donor_candidate_hashes(
-                username=username,
-                candidate=candidate,
-                session=session,
-                transient_failed_ids=transient_failed_ids,
-            )
-            if not cand_hashes:
-                continue
+                match_result = are_galleries_matching(
+                    my_hashes,
+                    cand_hashes,
+                    strong_threshold=PHASH_STRONG_DISTANCE_THRESHOLD,
+                )
+                if match_result.is_match:
+                    matched_candidate = dict(candidate)
+                    matched_candidate["donor_image_hashes"] = list(cand_hashes)
+                    matched_candidate["is_claimed_duplicate"] = False
+                    return matched_candidate, match_result
 
-            match_result = are_galleries_matching(my_hashes, cand_hashes)
-            is_strong_match = False
-            if match_result.is_match:
-                if match_result.min_distance is not None:
-                    if match_result.min_distance <= PHASH_STRONG_DISTANCE_THRESHOLD:
-                        is_strong_match = True
+            # Проход 2: занятые активные совместимые кандидаты донора (только строгий strong_phash_match)
+            for candidate in claimed_candidates:
+                cand_hashes = self._resolve_donor_candidate_hashes(
+                    username=username,
+                    candidate=candidate,
+                    session=session,
+                    transient_failed_ids=transient_failed_ids,
+                    pending_donor_hashes=active_pending_hashes,
+                    prehydrated=prehydrated,
+                )
+                if not cand_hashes:
+                    continue
 
-            if is_strong_match:
-                matched_candidate = dict(candidate)
-                matched_candidate["donor_image_hashes"] = list(cand_hashes)
-                matched_candidate["is_claimed_duplicate"] = True
-                return matched_candidate, match_result
+                match_result = are_galleries_matching(
+                    my_hashes,
+                    cand_hashes,
+                    strong_threshold=PHASH_STRONG_DISTANCE_THRESHOLD,
+                )
+                if match_result.is_match and match_result.reason == "strong_phash_match":
+                    matched_candidate = dict(candidate)
+                    matched_candidate["donor_image_hashes"] = list(cand_hashes)
+                    matched_candidate["is_claimed_duplicate"] = True
+                    return matched_candidate, match_result
 
-        return None, None
+            return None, None
+        finally:
+            if owns_pending_batch and active_pending_hashes:
+                self._flush_pending_donor_hashes(username, active_pending_hashes)
 
     def find_relisted_donor_item(
         self,
@@ -307,8 +431,14 @@ class SoldChecker:
 
         bound_tracked_items = []
         unbound_tracked_items = []
+        audit_ignored_count = 0
         for entry in profile_data.values():
+            if not isinstance(entry, dict):
+                continue
             if entry.get("status") == "published":
+                if _is_audit_ignored(entry):
+                    audit_ignored_count += 1
+                    continue
                 if _has_non_empty_my_item_id(entry):
                     bound_tracked_items.append(entry)
                 else:
@@ -321,13 +451,44 @@ class SoldChecker:
             tracked_items.append(entry)
 
         if not tracked_items:
-            logger.info(f"В профиле '{username}' нет перенесенных (published) товаров для проверки.")
+            if audit_ignored_count > 0:
+                logger.info(
+                    f"В профиле '{username}' нет активных для аудита (published) товаров "
+                    f"(пропущено по audit_ignored: {audit_ignored_count} шт.)."
+                )
+            else:
+                logger.info(f"В профиле '{username}' нет перенесенных (published) товаров для проверки.")
             return []
 
+        # Этап 1 (0–35%): сканирование каталога донора
         if progress_callback:
-            progress_callback(f"Сканирование каталога донора '{username}'...", 0.1)
+            progress_callback(f"Сканирование каталога донора '{username}'...", 0.05)
 
-        scanned_live_items = self.profile_scanner.scan_profile_items(username, driver)
+        def on_donor_scan_step(count, step):
+            if not progress_callback:
+                return
+            denom = len(tracked_items)
+            if count + 20 > denom:
+                denom = count + 20
+            if denom <= 0:
+                denom = 1
+            ratio = count / denom
+            if ratio > 1.0:
+                ratio = 1.0
+            stage_frac = 0.05 + (0.28 * ratio)
+            progress_callback(
+                f"Сканирование каталога донора '{username}': найдено {count} товаров (шаг {step})...",
+                stage_frac,
+            )
+
+        try:
+            scanned_live_items = self.profile_scanner.scan_profile_items(
+                username,
+                driver,
+                progress_callback=on_donor_scan_step,
+            )
+        except TypeError:
+            scanned_live_items = self.profile_scanner.scan_profile_items(username, driver)
         live_donor_items = []
         live_donor_ids = set()
         for live_entry in scanned_live_items:
@@ -360,10 +521,24 @@ class SoldChecker:
                 progress_callback("Ошибка: каталог загружен не полностью. Повторите попытку.", 1.0)
             return []
 
-        logger.info(
-            f"Донор '{username}': активных товаров на сайте: {len(live_donor_ids)}, "
-            f"в нашей базе перенесено: {len(tracked_items)}"
-        )
+        if audit_ignored_count > 0:
+            logger.info(
+                f"Донор '{username}': активных товаров на сайте: {len(live_donor_ids)}, "
+                f"в нашей базе перенесено: {len(tracked_items)} "
+                f"(пропущено по audit_ignored: {audit_ignored_count} шт.)"
+            )
+        else:
+            logger.info(
+                f"Донор '{username}': активных товаров на сайте: {len(live_donor_ids)}, "
+                f"в нашей базе перенесено: {len(tracked_items)}"
+            )
+
+        # Этап 2 (35–85%): текстовая сверка и фото-аудит (pHash)
+        if progress_callback:
+            progress_callback(
+                f"Сверка каталога донора '{username}' ({len(live_donor_ids)} товаров)...",
+                0.35,
+            )
 
         # Резервируем ID тех перенесенных товаров, которые активны на витрине донора
         # и имеют реальную непустую привязку my_item_id, чтобы проданный похожий товар
@@ -406,10 +581,17 @@ class SoldChecker:
 
         # Шаг 2: Ленивый fallback-поиск по pHash галереи только для кандидатов на sold_or_deleted
         if unmatched_after_text:
-            http_session = create_retry_session()
+            total_phash = len(unmatched_after_text)
+            logger.info(f"🖼️ Старт фото-аудиту (pHash): {total_phash} товарів...")
+            if progress_callback:
+                progress_callback(f"Фото-аудит (pHash): 0/{total_phash}...", 0.35)
+
+            http_session = get_shared_http_session()
             transient_failed_donor_ids = set()
+            pending_donor_hashes = {}
+            prehydrated = self._hydrate_cached_donor_hashes(username, live_donor_items)
             try:
-                for item in unmatched_after_text:
+                for idx, item in enumerate(unmatched_after_text, 1):
                     item_id = str(item.get("item_id"))
                     phash_candidate, match_metrics = self.find_relisted_donor_item_by_phash(
                         username=username,
@@ -418,6 +600,8 @@ class SoldChecker:
                         claimed_ids=claimed_relisted_ids,
                         session=http_session,
                         transient_failed_ids=transient_failed_donor_ids,
+                        pending_donor_hashes=pending_donor_hashes,
+                        prehydrated=prehydrated,
                     )
                     if phash_candidate and match_metrics:
                         relisted_id = str(phash_candidate.get("item_id"))
@@ -455,11 +639,15 @@ class SoldChecker:
                     else:
                         missing_donor_items.append(item)
                         self.profile_store.mark_donor_sold(username, item_id)
+
+                    phash_frac = 0.35 + (0.50 * (idx / total_phash))
+                    if progress_callback:
+                        progress_callback(f"Фото-аудит (pHash): {idx}/{total_phash}...", phash_frac)
+                    if idx % PHASH_PROGRESS_PULSE_STEP == 0:
+                        logger.info(f"🖼️ Фото-аудит (pHash): перевірено {idx}/{total_phash}...")
             finally:
-                try:
-                    http_session.close()
-                except Exception:
-                    pass
+                if pending_donor_hashes:
+                    self._flush_pending_donor_hashes(username, pending_donor_hashes)
 
         if relisted_count > 0:
             logger.info(
@@ -474,10 +662,17 @@ class SoldChecker:
             )
 
         if not missing_donor_items:
-            logger.info(
-                f"🎉 У донора '{username}' все перенесенные товары ({len(tracked_items)} шт.) "
-                f"по-прежнему активны (включая {relisted_count} перевыставленных)!"
-            )
+            if audit_ignored_count > 0:
+                logger.info(
+                    f"🎉 У донора '{username}' все перенесенные товары ({len(tracked_items)} шт.) "
+                    f"по-прежнему активны (включая {relisted_count} перевыставленных; "
+                    f"пропущено по audit_ignored: {audit_ignored_count} шт.)!"
+                )
+            else:
+                logger.info(
+                    f"🎉 У донора '{username}' все перенесенные товары ({len(tracked_items)} шт.) "
+                    f"по-прежнему активны (включая {relisted_count} перевыставленных)!"
+                )
             if progress_callback:
                 progress_callback(
                     f"Все товары донора '{username}' активны (перевыставлено: {relisted_count}). Проданных не найдено.",
@@ -485,12 +680,19 @@ class SoldChecker:
                 )
             return []
 
-        logger.info(f"⚠️ Обнаружено {len(missing_donor_items)} товаров донора, которые проданы или удалены!")
+        if audit_ignored_count > 0:
+            logger.info(
+                f"⚠️ Обнаружено {len(missing_donor_items)} товаров донора, которые проданы или удалены "
+                f"(пропущено по audit_ignored: {audit_ignored_count} шт.)!"
+            )
+        else:
+            logger.info(f"⚠️ Обнаружено {len(missing_donor_items)} товаров донора, которые проданы или удалены!")
 
+        # Этап 3 (85–100%): сканирование личного кабинета /my/clothes и финальное сопоставление
         if progress_callback:
             progress_callback(
-                f"Найдено {len(missing_donor_items)} пропавших у донора. Сканирование вашего кабинета...",
-                0.5,
+                f"Найдено {len(missing_donor_items)} пропавших у донора. Сканирование /my/clothes...",
+                0.85,
             )
 
         user_listings = self.profile_scanner.scan_target_account_listings(driver)
@@ -511,7 +713,7 @@ class SoldChecker:
             return []
 
         if progress_callback:
-            progress_callback("Сопоставление объявлений...", 0.8)
+            progress_callback("Сопоставление объявлений с /my/clothes...", 0.95)
 
         results = self.match_missing_items(username, missing_donor_items, user_listings)
 
@@ -531,13 +733,36 @@ class SoldChecker:
         total_profiles = len(saved_profiles)
 
         for idx, username in enumerate(saved_profiles, 1):
+            base_frac = (idx - 1) / total_profiles
             if progress_callback:
                 progress_callback(
                     f"Проверка профиля {idx}/{total_profiles}: '{username}'...",
-                    (idx - 1) / total_profiles,
+                    base_frac,
                 )
 
-            res = self.audit_donor_profile(username, driver)
+            profile_cb = None
+            if progress_callback:
+                def make_profile_progress_cb(profile_index, profile_name):
+                    def _on_sub_progress(sub_msg, sub_frac):
+                        clamped_sub = float(sub_frac)
+                        if clamped_sub < 0.0:
+                            clamped_sub = 0.0
+                        elif clamped_sub > 1.0:
+                            clamped_sub = 1.0
+                        overall_frac = ((profile_index - 1) + clamped_sub) / total_profiles
+                        if total_profiles == 1:
+                            display_msg = sub_msg
+                        elif str(sub_msg).startswith("Фото-аудит (pHash):"):
+                            display_msg = sub_msg
+                        else:
+                            display_msg = f"[{profile_index}/{total_profiles} {profile_name}] {sub_msg}"
+                        progress_callback(display_msg, overall_frac)
+
+                    return _on_sub_progress
+
+                profile_cb = make_profile_progress_cb(idx, username)
+
+            res = self.audit_donor_profile(username, driver, progress_callback=profile_cb)
             all_results.extend(res)
 
         if progress_callback:
@@ -573,6 +798,8 @@ class SoldChecker:
         profile_data = self.profile_store.load_profile(donor_username)
         for entry_id, entry in profile_data.items():
             if str(entry_id) in missing_donor_ids:
+                continue
+            if _is_audit_ignored(entry):
                 continue
             if entry.get("status") != "published":
                 continue

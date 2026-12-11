@@ -1,10 +1,13 @@
+import concurrent.futures
 import io
 import os
 import re
+import threading
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import imagehash
+import requests
 from PIL import Image
 
 import src.config as app_config
@@ -20,7 +23,29 @@ from src.scraper.image_downloader import create_retry_session
 from src.scraper.parser import extract_apollo_state_from_html
 from src.utils.logger import logger
 
+GALLERY_DOWNLOAD_MAX_WORKERS = 6
 ORIGINAL_IMAGE_PRIORITY_SCORE = 100_000_000
+PHASH_STRONG_MIN_MATCHES = 2
+PHASH_SINGLE_PHOTO_MAX_DISTANCE = 4
+PHASH_MEDIUM_STRICT_DISTANCE_THRESHOLD = 10
+PHASH_MEDIUM_STRICT_MIN_MATCHES = 3
+PHASH_MEDIUM_STRICT_MAX_MIN_DISTANCE = 6
+
+_SHARED_HTTP_SESSION = None
+_SHARED_SESSION_LOCK = threading.Lock()
+
+
+def get_shared_http_session() -> requests.Session:
+    """Возвращает общий requests.Session() (HTTP Keep-Alive) для скачивания страниц и фото галерей."""
+    global _SHARED_HTTP_SESSION
+    if _SHARED_HTTP_SESSION is None:
+        with _SHARED_SESSION_LOCK:
+            if _SHARED_HTTP_SESSION is None:
+                shared_session = create_retry_session()
+                if not isinstance(shared_session, requests.Session):
+                    shared_session = requests.Session()
+                _SHARED_HTTP_SESSION = shared_session
+    return _SHARED_HTTP_SESSION
 
 RESIZE_QUERY_PARAM_NAMES = {
     "w",
@@ -464,6 +489,31 @@ def compute_gallery_phashes_from_files(
     return hashes
 
 
+def _download_and_hash_single_photo(
+    photo_url: str,
+    active_session,
+    timeout: int = HTTP_IMAGE_TIMEOUT,
+    min_size: int = IMAGE_HASH_MIN_SIZE_PX,
+) -> str | None:
+    """Скачивает одно фото через общий requests.Session и вычисляет его hex pHash."""
+    try:
+        response = active_session.get(photo_url, timeout=timeout)
+        if response.status_code != 200:
+            logger.warning(
+                f"Пропуск фото при расчёте pHash ({photo_url}): HTTP {response.status_code}"
+            )
+            return None
+
+        return compute_image_phash_from_bytes(
+            response.content,
+            min_size=min_size,
+            source_label=photo_url,
+        )
+    except Exception as err:
+        logger.warning(f"Сетевая ошибка при скачивании фото для pHash ({photo_url}): {err}")
+        return None
+
+
 def compute_gallery_phashes_from_urls(
     photo_urls: list[str],
     session=None,
@@ -471,49 +521,38 @@ def compute_gallery_phashes_from_urls(
     min_size: int = IMAGE_HASH_MIN_SIZE_PX,
 ) -> list[str]:
     """
-    Скачивает фотографии галереи в память (без падения на 404 и сетевых ошибках),
+    Параллельно скачивает фотографии галереи в память через общий requests.Session (Keep-Alive)
+    и ThreadPoolExecutor(max_workers=6) без падения на 404 и сетевых ошибках,
     отбрасывает иконки < 200px, дедуплицирует размеры одного фото и возвращает список hex pHash.
     """
     dedup_urls = deduplicate_gallery_image_urls(photo_urls, min_size=min_size)
     if not dedup_urls:
         return []
 
-    owns_session = False
     active_session = session
     if active_session is None:
-        active_session = create_retry_session()
-        owns_session = True
+        active_session = get_shared_http_session()
 
     hashes = []
     seen_hashes = set()
+    futures = []
 
-    try:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
         for photo_url in dedup_urls:
-            try:
-                response = active_session.get(photo_url, timeout=timeout)
-                if response.status_code != 200:
-                    logger.warning(
-                        f"Пропуск фото при расчёте pHash ({photo_url}): HTTP {response.status_code}"
-                    )
-                    continue
+            future = executor.submit(
+                _download_and_hash_single_photo,
+                photo_url,
+                active_session,
+                timeout,
+                min_size,
+            )
+            futures.append(future)
 
-                hex_hash = compute_image_phash_from_bytes(
-                    response.content,
-                    min_size=min_size,
-                    source_label=photo_url,
-                )
-                if hex_hash and hex_hash not in seen_hashes:
-                    seen_hashes.add(hex_hash)
-                    hashes.append(hex_hash)
-            except Exception as err:
-                logger.warning(f"Сетевая ошибка при скачивании фото для pHash ({photo_url}): {err}")
-                continue
-    finally:
-        if owns_session:
-            try:
-                active_session.close()
-            except Exception:
-                pass
+        for future in futures:
+            hex_hash = future.result()
+            if hex_hash and hex_hash not in seen_hashes:
+                seen_hashes.add(hex_hash)
+                hashes.append(hex_hash)
 
     return hashes
 
@@ -527,6 +566,7 @@ def fetch_item_gallery_phashes(
 ) -> list[str]:
     """
     Получает список hex-строк pHash галереи товара по URL карточки товара (или прямому URL фото).
+    Использует общий requests.Session() с HTTP Keep-Alive, если сессия не передана явно.
     Аккуратно обрабатывает 404 и сетевые ошибки без падения процесса.
     """
     if not item_url or not isinstance(item_url, str):
@@ -539,79 +579,70 @@ def fetch_item_gallery_phashes(
     if os.path.isfile(clean_url):
         return compute_gallery_phashes_from_files([clean_url], min_size=min_size)
 
-    owns_session = False
     active_session = session
     if active_session is None:
-        active_session = create_retry_session()
-        owns_session = True
+        active_session = get_shared_http_session()
 
     try:
-        try:
-            response = active_session.get(clean_url, timeout=page_timeout)
-        except Exception as err:
-            logger.warning(f"Сетевая ошибка загрузки страницы товара для pHash ({clean_url}): {err}")
+        response = active_session.get(clean_url, timeout=page_timeout)
+    except Exception as err:
+        logger.warning(f"Сетевая ошибка загрузки страницы товара для pHash ({clean_url}): {err}")
+        return []
+
+    if response.status_code != 200:
+        logger.warning(
+            f"Страница товара недоступна при расчёте pHash ({clean_url}): HTTP {response.status_code}"
+        )
+        return []
+
+    headers = getattr(response, "headers", None)
+    content_type = ""
+    if isinstance(headers, dict):
+        content_type = str(headers.get("Content-Type", "") or "").lower()
+    elif headers is not None and hasattr(headers, "get"):
+        content_type = str(headers.get("Content-Type", "") or "").lower()
+
+    if content_type.startswith("image/"):
+        accepted, _key, _score, _norm = _analyze_image_url(clean_url, min_size=min_size)
+        if not accepted:
             return []
+        direct_hash = compute_image_phash_from_bytes(
+            response.content,
+            min_size=min_size,
+            source_label=clean_url,
+        )
+        if direct_hash:
+            return [direct_hash]
+        return []
 
-        if response.status_code != 200:
-            logger.warning(
-                f"Страница товара недоступна при расчёте pHash ({clean_url}): HTTP {response.status_code}"
-            )
-            return []
+    html_text = getattr(response, "text", "") or ""
+    photo_urls = extract_gallery_photo_urls_from_html(
+        html_text,
+        item_url=clean_url,
+        min_size=min_size,
+    )
+    if photo_urls:
+        return compute_gallery_phashes_from_urls(
+            photo_urls,
+            session=active_session,
+            timeout=timeout,
+            min_size=min_size,
+        )
 
-        headers = getattr(response, "headers", None)
-        content_type = ""
-        if isinstance(headers, dict):
-            content_type = str(headers.get("Content-Type", "") or "").lower()
-        elif headers is not None and hasattr(headers, "get"):
-            content_type = str(headers.get("Content-Type", "") or "").lower()
-
-        if content_type.startswith("image/"):
-            accepted, _key, _score, _norm = _analyze_image_url(clean_url, min_size=min_size)
-            if not accepted:
-                return []
+    # Резерв: если передан прямой URL картинки, но сервер/мок не вернул заголовок Content-Type
+    raw_content = getattr(response, "content", b"")
+    if raw_content and "<html" not in html_text.lower() and "__apollo_state__" not in html_text.lower():
+        accepted, _key, _score, _norm = _analyze_image_url(clean_url, min_size=min_size)
+        if accepted:
             direct_hash = compute_image_phash_from_bytes(
-                response.content,
+                raw_content,
                 min_size=min_size,
                 source_label=clean_url,
             )
             if direct_hash:
                 return [direct_hash]
-            return []
 
-        html_text = getattr(response, "text", "") or ""
-        photo_urls = extract_gallery_photo_urls_from_html(
-            html_text,
-            item_url=clean_url,
-            min_size=min_size,
-        )
-        if photo_urls:
-            return compute_gallery_phashes_from_urls(
-                photo_urls,
-                session=active_session,
-                timeout=timeout,
-                min_size=min_size,
-            )
-
-        # Резерв: если передан прямой URL картинки, но сервер/мок не вернул заголовок Content-Type
-        raw_content = getattr(response, "content", b"")
-        if raw_content and "<html" not in html_text.lower() and "__apollo_state__" not in html_text.lower():
-            accepted, _key, _score, _norm = _analyze_image_url(clean_url, min_size=min_size)
-            if accepted:
-                direct_hash = compute_image_phash_from_bytes(
-                    raw_content,
-                    min_size=min_size,
-                    source_label=clean_url,
-                )
-                if direct_hash:
-                    return [direct_hash]
-
-        return []
-    finally:
-        if owns_session:
-            try:
-                active_session.close()
-            except Exception:
-                pass
+    return []
 
 
 def get_gallery_phashes(
@@ -726,18 +757,45 @@ def hamming_distance(hash_a: str, hash_b: str) -> int | None:
         return None
 
 
+def is_strict_strong_phash_match(
+    hashes_a_count: int,
+    hashes_b_count: int,
+    strong_matches: int,
+    min_distance: int | None,
+    min_strong_pairs: int = PHASH_STRONG_MIN_MATCHES,
+    single_photo_max_distance: int = PHASH_SINGLE_PHOTO_MAX_DISTANCE,
+) -> bool:
+    """
+    Единая строгая проверка strong_phash_match для Прохода 1 и Прохода 2:
+    - минимум min_strong_pairs (2) независимые пары с dist <= PHASH_STRONG_DISTANCE_THRESHOLD (8), ИЛИ
+    - 1 пара с dist <= single_photo_max_distance (4), только если в одной из галерей всего 1 хеш.
+    """
+    if strong_matches >= min_strong_pairs:
+        return True
+
+    if hashes_a_count == 1 or hashes_b_count == 1:
+        if strong_matches >= 1 and min_distance is not None:
+            if min_distance <= single_photo_max_distance:
+                return True
+
+    return False
+
+
 def are_galleries_matching(
     hashes_a: list[str],
     hashes_b: list[str],
     strong_threshold: int = PHASH_STRONG_DISTANCE_THRESHOLD,
-    medium_threshold: int = PHASH_MEDIUM_DISTANCE_THRESHOLD,
-    medium_min_matches: int = PHASH_MEDIUM_MIN_MATCHES,
+    medium_threshold: int = PHASH_MEDIUM_STRICT_DISTANCE_THRESHOLD,
+    medium_min_matches: int = PHASH_MEDIUM_STRICT_MIN_MATCHES,
+    medium_max_min_distance: int = PHASH_MEDIUM_STRICT_MAX_MIN_DISTANCE,
 ) -> GalleryMatchResult:
     """
     Сравнивает каждый хеш из hashes_a с каждым хешем из hashes_b по Хэмминговой дистанции.
     Правило совпадения галерей:
-    - хотя бы 1 пара с dist <= 8 (strong_threshold), ИЛИ
-    - хотя бы 2 пары с dist <= 12 (medium_threshold).
+    - strong_phash_match: минимум 2 независимые пары с dist <= 8 (strong_threshold),
+      ИЛИ 1 пара с dist <= 4, только если хотя бы в одной из галерей всего 1 хеш;
+    - double_medium_phash_match: минимум 3 независимые пары с dist <= 10 (medium_threshold)
+      и min_distance <= 6 (medium_max_min_distance).
     """
     parsed_a = _parse_unique_hashes(hashes_a)
     parsed_b = _parse_unique_hashes(hashes_b)
@@ -778,7 +836,12 @@ def are_galleries_matching(
     strong_matches = _count_max_bipartite_matches(len(parsed_a), strong_adj)
     medium_matches = _count_max_bipartite_matches(len(parsed_a), medium_adj)
 
-    if strong_matches >= 1:
+    if is_strict_strong_phash_match(
+        len(parsed_a),
+        len(parsed_b),
+        strong_matches,
+        min_distance,
+    ):
         return GalleryMatchResult(
             is_match=True,
             min_distance=min_distance,
@@ -790,15 +853,16 @@ def are_galleries_matching(
         )
 
     if medium_matches >= medium_min_matches:
-        return GalleryMatchResult(
-            is_match=True,
-            min_distance=min_distance,
-            strong_matches=strong_matches,
-            medium_matches=medium_matches,
-            raw_strong_pairs=raw_strong_pairs,
-            raw_medium_pairs=raw_medium_pairs,
-            reason="double_medium_phash_match",
-        )
+        if min_distance is not None and min_distance <= medium_max_min_distance:
+            return GalleryMatchResult(
+                is_match=True,
+                min_distance=min_distance,
+                strong_matches=strong_matches,
+                medium_matches=medium_matches,
+                raw_strong_pairs=raw_strong_pairs,
+                raw_medium_pairs=raw_medium_pairs,
+                reason="double_medium_phash_match",
+            )
 
     return GalleryMatchResult(
         is_match=False,
