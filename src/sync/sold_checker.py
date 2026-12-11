@@ -1,6 +1,7 @@
 from src.config import (
     AUDIT_MIN_DONOR_CATALOG_RATIO,
     AUDIT_MIN_TRACKED_FOR_RATIO_GUARD,
+    PHASH_STRONG_DISTANCE_THRESHOLD,
 )
 from src.scraper.image_downloader import create_retry_session
 from src.scraper.profile_scanner import ProfileScanner
@@ -16,6 +17,18 @@ from src.utils.image_hash_utils import (
     get_gallery_phashes,
 )
 from src.utils.logger import logger
+
+
+def _has_non_empty_my_item_id(entry: dict) -> bool:
+    """Проверяет, что у записи профиля заполнен реальный непустой my_item_id."""
+    if not isinstance(entry, dict):
+        return False
+    raw_my_id = entry.get("my_item_id")
+    if raw_my_id is None:
+        return False
+    if str(raw_my_id).strip() == "":
+        return False
+    return True
 
 
 class SoldChecker:
@@ -54,10 +67,13 @@ class SoldChecker:
         tracked_item: dict,
         live_donor_items: list[dict],
         claimed_ids: set = None,
+        only_claimed: bool = False,
     ) -> list[dict]:
         """
-        Отбирает кандидатов среди активных непривязанных товаров донора
+        Отбирает кандидатов среди активных товаров донора
         того же типа вещи (если определён) и совместимого размера (если определён).
+        По умолчанию (only_claimed=False) возвращает только свободные (не занятые) карточки;
+        при only_claimed=True возвращает только уже занятые активные карточки для проверки дублей.
         В начало списка помещает кандидатов, у которых уже есть закэшированные хеши в JSON,
         затем кандидатов с точно совпавшим типом одежды.
         """
@@ -68,6 +84,7 @@ class SoldChecker:
         if claimed_ids is not None:
             used_ids = claimed_ids
 
+        tracked_id = str(tracked_item.get("item_id", "") or "")
         source_type = detect_item_garment_type(tracked_item)
         cached_candidates = []
         exact_type_candidates = []
@@ -77,8 +94,14 @@ class SoldChecker:
             cand_id = str(candidate.get("item_id", "") or "")
             if not cand_id:
                 continue
-            if cand_id in used_ids:
+            if tracked_id and cand_id == tracked_id:
                 continue
+            if only_claimed:
+                if cand_id not in used_ids:
+                    continue
+            else:
+                if cand_id in used_ids:
+                    continue
             if not is_phash_candidate_compatible(tracked_item, candidate):
                 continue
 
@@ -108,6 +131,42 @@ class SoldChecker:
 
         return ordered
 
+    def _resolve_donor_candidate_hashes(
+        self,
+        username: str,
+        candidate: dict,
+        session=None,
+        transient_failed_ids: set = None,
+    ) -> list[str]:
+        """Возвращает pHash галереи кандидата донора из JSON-кэша или скачивает и кэширует их."""
+        cand_id = str(candidate.get("item_id", "") or "")
+        if not cand_id:
+            return []
+
+        cand_hashes = candidate.get("donor_image_hashes")
+        if not isinstance(cand_hashes, list) or len(cand_hashes) == 0:
+            cand_hashes = self.profile_store.get_donor_image_hashes(username, cand_id)
+
+        if not cand_hashes:
+            if transient_failed_ids is not None and cand_id in transient_failed_ids:
+                return []
+
+            cand_url = candidate.get("url", "")
+            if not cand_url:
+                return []
+
+            fetched_cand_hashes = self._fetch_gallery_hashes(cand_url, session=session)
+            if fetched_cand_hashes:
+                cand_hashes = list(fetched_cand_hashes)
+                candidate["donor_image_hashes"] = cand_hashes
+                self.profile_store.save_donor_image_hashes(username, cand_id, cand_hashes)
+            else:
+                if transient_failed_ids is not None:
+                    transient_failed_ids.add(cand_id)
+                return []
+
+        return list(cand_hashes)
+
     def find_relisted_donor_item_by_phash(
         self,
         username: str,
@@ -119,19 +178,30 @@ class SoldChecker:
     ) -> tuple[dict | None, GalleryMatchResult | None]:
         """
         Ленивый fallback-поиск перевыставления по pHash галереи фотографий.
-        Запускается только если старый ID донора пропал и текстовый матчинг не нашёл пару.
+        1. Сначала ищет среди свободных совместимых кандидатов донора (порог <= 8 или 2x <= 12).
+        2. Если среди свободных совпадений нет — делает второй проход по уже занятым активным
+           совместимым кандидатам донора, но строго по порогу strong_phash_match
+           (min_distance <= PHASH_STRONG_DISTANCE_THRESHOLD), помечая результат флагом is_claimed_duplicate.
         Кэширует my_image_hashes и donor_image_hashes в JSON профиля.
         """
         if not tracked_item or not live_donor_items:
             return None, None
 
-        eligible_candidates = self.select_phash_candidates(
+        free_candidates = self.select_phash_candidates(
             username=username,
             tracked_item=tracked_item,
             live_donor_items=live_donor_items,
             claimed_ids=claimed_ids,
+            only_claimed=False,
         )
-        if not eligible_candidates:
+        claimed_candidates = self.select_phash_candidates(
+            username=username,
+            tracked_item=tracked_item,
+            live_donor_items=live_donor_items,
+            claimed_ids=claimed_ids,
+            only_claimed=True,
+        )
+        if not free_candidates and not claimed_candidates:
             return None, None
 
         item_id = str(tracked_item.get("item_id", "") or "")
@@ -153,37 +223,46 @@ class SoldChecker:
             if item_id:
                 self.profile_store.save_my_image_hashes(username, item_id, my_hashes)
 
-        for candidate in eligible_candidates:
-            cand_id = str(candidate.get("item_id", "") or "")
-            if not cand_id:
-                continue
-
-            cand_hashes = candidate.get("donor_image_hashes")
-            if not isinstance(cand_hashes, list) or len(cand_hashes) == 0:
-                cand_hashes = self.profile_store.get_donor_image_hashes(username, cand_id)
-
+        # Проход 1: свободные совместимые кандидаты донора (перепривязка при <= 8 или 2x <= 12)
+        for candidate in free_candidates:
+            cand_hashes = self._resolve_donor_candidate_hashes(
+                username=username,
+                candidate=candidate,
+                session=session,
+                transient_failed_ids=transient_failed_ids,
+            )
             if not cand_hashes:
-                if transient_failed_ids is not None and cand_id in transient_failed_ids:
-                    continue
-
-                cand_url = candidate.get("url", "")
-                if not cand_url:
-                    continue
-
-                fetched_cand_hashes = self._fetch_gallery_hashes(cand_url, session=session)
-                if fetched_cand_hashes:
-                    cand_hashes = list(fetched_cand_hashes)
-                    candidate["donor_image_hashes"] = cand_hashes
-                    self.profile_store.save_donor_image_hashes(username, cand_id, cand_hashes)
-                else:
-                    if transient_failed_ids is not None:
-                        transient_failed_ids.add(cand_id)
-                    continue
+                continue
 
             match_result = are_galleries_matching(my_hashes, cand_hashes)
             if match_result.is_match:
                 matched_candidate = dict(candidate)
                 matched_candidate["donor_image_hashes"] = list(cand_hashes)
+                matched_candidate["is_claimed_duplicate"] = False
+                return matched_candidate, match_result
+
+        # Проход 2: занятые активные совместимые кандидаты донора (только строгий strong_phash_match)
+        for candidate in claimed_candidates:
+            cand_hashes = self._resolve_donor_candidate_hashes(
+                username=username,
+                candidate=candidate,
+                session=session,
+                transient_failed_ids=transient_failed_ids,
+            )
+            if not cand_hashes:
+                continue
+
+            match_result = are_galleries_matching(my_hashes, cand_hashes)
+            is_strong_match = False
+            if match_result.is_match:
+                if match_result.min_distance is not None:
+                    if match_result.min_distance <= PHASH_STRONG_DISTANCE_THRESHOLD:
+                        is_strong_match = True
+
+            if is_strong_match:
+                matched_candidate = dict(candidate)
+                matched_candidate["donor_image_hashes"] = list(cand_hashes)
+                matched_candidate["is_claimed_duplicate"] = True
                 return matched_candidate, match_result
 
         return None, None
@@ -226,10 +305,20 @@ class SoldChecker:
             logger.warning(f"База профиля '{username}' пуста или не найдена.")
             return []
 
-        tracked_items = []
+        bound_tracked_items = []
+        unbound_tracked_items = []
         for entry in profile_data.values():
             if entry.get("status") == "published":
-                tracked_items.append(entry)
+                if _has_non_empty_my_item_id(entry):
+                    bound_tracked_items.append(entry)
+                else:
+                    unbound_tracked_items.append(entry)
+
+        tracked_items = []
+        for entry in bound_tracked_items:
+            tracked_items.append(entry)
+        for entry in unbound_tracked_items:
+            tracked_items.append(entry)
 
         if not tracked_items:
             logger.info(f"В профиле '{username}' нет перенесенных (published) товаров для проверки.")
@@ -238,12 +327,16 @@ class SoldChecker:
         if progress_callback:
             progress_callback(f"Сканирование каталога донора '{username}'...", 0.1)
 
-        live_donor_items = self.profile_scanner.scan_profile_items(username, driver)
+        scanned_live_items = self.profile_scanner.scan_profile_items(username, driver)
+        live_donor_items = []
         live_donor_ids = set()
-        for live_entry in live_donor_items:
-            raw_live_id = live_entry.get("item_id")
-            if raw_live_id:
-                live_donor_ids.add(str(raw_live_id))
+        for live_entry in scanned_live_items:
+            if isinstance(live_entry, dict):
+                live_copy = dict(live_entry)
+                live_donor_items.append(live_copy)
+                raw_live_id = live_copy.get("item_id")
+                if raw_live_id:
+                    live_donor_ids.add(str(raw_live_id))
 
         # ЗАЩИТА: Если каталог донора не загрузился (0 товаров)
         if len(live_donor_ids) == 0 and len(tracked_items) > 0:
@@ -272,17 +365,20 @@ class SoldChecker:
             f"в нашей базе перенесено: {len(tracked_items)}"
         )
 
-        # Резервируем ID тех перенесенных товаров, которые сами по себе активны на витрине донора,
-        # чтобы проданный похожий товар не «украл» чужой живой ID.
+        # Резервируем ID тех перенесенных товаров, которые активны на витрине донора
+        # и имеют реальную непустую привязку my_item_id, чтобы проданный похожий товар
+        # не «украл» чужой живой ID, а пустые записи (my_item_id: null) оставались свободными.
         claimed_relisted_ids = set()
         for tracked in tracked_items:
-            tracked_id = str(tracked.get("item_id", ""))
+            tracked_id = str(tracked.get("item_id", "") or "").strip()
             if tracked_id and tracked_id in live_donor_ids:
-                claimed_relisted_ids.add(tracked_id)
+                if _has_non_empty_my_item_id(tracked):
+                    claimed_relisted_ids.add(tracked_id)
 
         missing_donor_items = []
         relisted_count = 0
         phash_relisted_count = 0
+        duplicate_confirmed_count = 0
         unmatched_after_text = []
 
         # Шаг 1: Быстрый текстовый поиск перевыставлений для всех пропавших ID (без сетевых запросов к фото)
@@ -324,19 +420,38 @@ class SoldChecker:
                         transient_failed_ids=transient_failed_donor_ids,
                     )
                     if phash_candidate and match_metrics:
-                        relisted_count += 1
-                        phash_relisted_count += 1
                         relisted_id = str(phash_candidate.get("item_id"))
-                        claimed_relisted_ids.add(relisted_id)
-                        logger.info(
-                            f"🖼️ Фото-аудит (pHash): обнаружено перевыставление товара #{item_id} "
-                            f"('{item.get('title', '')}') под новым ID #{relisted_id} "
-                            f"('{phash_candidate.get('title', '')}', {phash_candidate.get('url', '')}) | "
-                            f"min_dist={match_metrics.min_distance}, "
-                            f"пар<=8: {match_metrics.strong_matches}, "
-                            f"пар<=12: {match_metrics.medium_matches} ({match_metrics.reason})"
-                        )
-                        self.profile_store.relink_donor_item(username, item_id, phash_candidate)
+                        is_claimed_duplicate = False
+                        if phash_candidate.get("is_claimed_duplicate"):
+                            is_claimed_duplicate = True
+                        elif relisted_id in claimed_relisted_ids:
+                            is_claimed_duplicate = True
+
+                        if is_claimed_duplicate:
+                            duplicate_confirmed_count += 1
+                            item["donor_state"] = "active"
+                            self.profile_store.mark_donor_active(username, item_id)
+                            logger.info(
+                                f"🖼️ Фото-аудит (pHash): товар #{item_id} ('{item.get('title', '')}') "
+                                f"не списан в проданные, так как у донора подтверждён активный дубль "
+                                f"#{relisted_id} ('{phash_candidate.get('title', '')}', "
+                                f"{phash_candidate.get('url', '')}) по strong_phash_match | "
+                                f"min_dist={match_metrics.min_distance}, "
+                                f"пар<=8: {match_metrics.strong_matches}. Привязка #{relisted_id} не изменена."
+                            )
+                        else:
+                            relisted_count += 1
+                            phash_relisted_count += 1
+                            claimed_relisted_ids.add(relisted_id)
+                            logger.info(
+                                f"🖼️ Фото-аудит (pHash): обнаружено перевыставление товара #{item_id} "
+                                f"('{item.get('title', '')}') под новым ID #{relisted_id} "
+                                f"('{phash_candidate.get('title', '')}', {phash_candidate.get('url', '')}) | "
+                                f"min_dist={match_metrics.min_distance}, "
+                                f"пар<=8: {match_metrics.strong_matches}, "
+                                f"пар<=12: {match_metrics.medium_matches} ({match_metrics.reason})"
+                            )
+                            self.profile_store.relink_donor_item(username, item_id, phash_candidate)
                     else:
                         missing_donor_items.append(item)
                         self.profile_store.mark_donor_sold(username, item_id)
@@ -350,6 +465,12 @@ class SoldChecker:
             logger.info(
                 f"✨ Распознано и автоматически обновлено перевыставленных донором товаров: "
                 f"{relisted_count} шт. (из них по pHash галереи: {phash_relisted_count} шт.)"
+            )
+
+        if duplicate_confirmed_count > 0:
+            logger.info(
+                f"🛡️ Оставлено активными за счёт подтверждённых активных дублей у донора (strong_phash_match): "
+                f"{duplicate_confirmed_count} шт."
             )
 
         if not missing_donor_items:

@@ -581,6 +581,7 @@ def test_json_hash_cache_saved_and_reused_without_redownloading_on_next_audit(st
     hash_map = {
         "https://shafa.ua/uk/women/platya/9300-suknya-chorna-l": ["0000000000000000"],
         "https://shafa.ua/uk/women/platya/405-novinka-suknya-vechirnya-l": ["0f0f0f0f0f0f0f0f"],
+        "https://shafa.ua/uk/women/platya/301-suknya-aktivna-l": ["f0f0f0f0f0f0f0f0"],
     }
     fetch_calls = []
 
@@ -594,22 +595,24 @@ def test_json_hash_cache_saved_and_reused_without_redownloading_on_next_audit(st
         gallery_hash_fetcher=mock_hash_fetcher,
     )
 
-    # Аудит №1: хешей ещё нет -> скачиваются и кэшируются в JSON профиля
+    # Аудит №1: хешей ещё нет -> скачиваются и кэшируются в JSON профиля (включая занятого кандидата #301 во 2-м проходе)
     first_results = checker.audit_donor_profile(username, driver=MagicMock())
     assert len(first_results) == 1
     assert first_results[0]["donor_item_id"] == "300"
-    assert len(fetch_calls) == 2
+    assert len(fetch_calls) == 3
 
     profile_after_first = store.load_profile(username)
     assert profile_after_first["300"]["donor_state"] == "sold_or_deleted"
     assert profile_after_first["300"]["my_image_hashes"] == ["0000000000000000"]
     assert store.get_donor_image_hashes(username, "405") == ["0f0f0f0f0f0f0f0f"]
+    assert store.get_donor_image_hashes(username, "301") == ["f0f0f0f0f0f0f0f0"]
 
     # Проверяем, что кэш реально записан на диск в JSON-файл профиля
     raw_json_on_disk = json.loads(
         open(store.get_profile_path(username), "r", encoding="utf-8").read()
     )
     assert raw_json_on_disk["300"]["my_image_hashes"] == ["0000000000000000"]
+    assert raw_json_on_disk["301"]["donor_image_hashes"] == ["f0f0f0f0f0f0f0f0"]
     assert raw_json_on_disk["_donor_image_hashes"]["405"] == ["0f0f0f0f0f0f0f0f"]
 
     # Аудит №2 (даже с новым экземпляром ProfileStore и SoldChecker): 0 сетевых обращений за хешами
@@ -623,3 +626,224 @@ def test_json_hash_cache_saved_and_reused_without_redownloading_on_next_audit(st
     second_results = second_checker.audit_donor_profile(username, driver=MagicMock())
     assert len(second_results) == 1
     assert fetch_calls == []
+
+
+def test_published_donor_card_with_null_my_item_id_is_not_claimed_and_relinks(store):
+    """
+    Активная карточка донора в профиле со status == 'published' и my_item_id = None
+    не должна попадать в claimed_relisted_ids и должна быть доступна для перепривязки.
+    """
+    username = "elena_tet"
+    store.upsert_scanned_items(
+        username,
+        [
+            {
+                "item_id": "500",
+                "url": "https://shafa.ua/uk/women/platya/500-suknya-shovkova-m",
+                "title": "Сукня шовкова розмір M",
+                "price": "400",
+            },
+            {
+                "item_id": "501",
+                "url": "https://shafa.ua/uk/women/platya/501-eksklyuziv-italiya-m",
+                "title": "Ексклюзив Італія люкс M",
+                "price": "920",
+            },
+        ],
+    )
+    # Карточка #500 реально привязана к нашему объявлению #9500, но её старый ID у донора пропал
+    store.mark_item_status(
+        username,
+        "500",
+        "published",
+        my_item_url="https://shafa.ua/uk/women/platya/9500-suknya-shovkova-m",
+        my_item_id="9500",
+    )
+    # Карточка #501 имеет статус published, но пустую привязку my_item_id = None
+    store.mark_item_status(
+        username,
+        "501",
+        "published",
+        my_item_url=None,
+        my_item_id=None,
+    )
+
+    profile_before = store.load_profile(username)
+    assert profile_before["501"]["status"] == "published"
+    assert profile_before["501"]["my_item_id"] is None
+
+    live_donor_items = [
+        {
+            "item_id": "501",
+            "url": "https://shafa.ua/uk/women/platya/501-eksklyuziv-italiya-m",
+            "title": "Ексклюзив Італія люкс M",
+            "price": "920",
+        },
+    ]
+
+    mock_scanner = MagicMock()
+    mock_scanner.scan_profile_items.return_value = live_donor_items
+
+    base_hash = "123456789abcdef0"
+    close_hash = _flip_lowest_bits(base_hash, 4)
+    hash_map = {
+        "https://shafa.ua/uk/women/platya/9500-suknya-shovkova-m": [base_hash],
+        "https://shafa.ua/uk/women/platya/501-eksklyuziv-italiya-m": [close_hash],
+    }
+
+    def mock_hash_fetcher(url: str) -> list[str]:
+        return list(hash_map.get(url, []))
+
+    checker = SoldChecker(
+        profile_store=store,
+        profile_scanner=mock_scanner,
+        gallery_hash_fetcher=mock_hash_fetcher,
+    )
+
+    sold_results = checker.audit_donor_profile(username, driver=MagicMock())
+    assert sold_results == []
+    mock_scanner.scan_target_account_listings.assert_not_called()
+
+    updated_profile = store.load_profile(username)
+    assert "500" not in updated_profile
+    assert "501" in updated_profile
+    assert updated_profile["501"]["my_item_id"] == "9500"
+    assert updated_profile["501"]["my_item_url"] == "https://shafa.ua/uk/women/platya/9500-suknya-shovkova-m"
+    assert updated_profile["501"]["donor_state"] == "active"
+
+
+def test_claimed_donor_duplicate_strong_phash_match_prevents_sold_without_overwriting_foreign_binding(
+    store,
+    caplog,
+):
+    """
+    Если все активные дубли товара у донора уже привязаны к другому my_item_id:
+    - при strong_phash_match (min_distance <= 8) наш товар НЕ попадает в sold_or_deleted,
+      его donor_state обновляется в 'active', а чужая привязка занятого дубля НЕ перезаписывается;
+    - при слабом/среднем совпадении (2x <= 12, но min_distance > 8) занятый дубль не спасает от sold_or_deleted.
+    """
+    username = "elena_tet"
+    store.upsert_scanned_items(
+        username,
+        [
+            {
+                "item_id": "600",
+                "url": "https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/600-kurtka-zimova-l",
+                "title": "Куртка зимова тепла розмір L",
+                "price": "1100",
+            },
+            {
+                "item_id": "601",
+                "url": "https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/601-kurtka-puhovik-l",
+                "title": "Куртка пуховик оригінал розмір L",
+                "price": "1650",
+            },
+        ],
+    )
+    store.mark_item_status(
+        username,
+        "600",
+        "published",
+        my_item_url="https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/9600-kurtka-zimova-l",
+        my_item_id="9600",
+    )
+    store.mark_item_status(
+        username,
+        "601",
+        "published",
+        my_item_url="https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/9601-kurtka-puhovik-l",
+        my_item_id="9601",
+    )
+    # Имитируем устаревший статус sold_or_deleted, чтобы убедиться, что он сбросится в active
+    store.mark_donor_sold(username, "600")
+
+    # На витрине донора остался только #601 (уже привязанный к нашему другому объявлению #9601)
+    live_donor_items = [
+        {
+            "item_id": "601",
+            "url": "https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/601-kurtka-puhovik-l",
+            "title": "Куртка пуховик оригінал розмір L",
+            "price": "1650",
+        },
+    ]
+
+    mock_scanner = MagicMock()
+    mock_scanner.scan_profile_items.return_value = live_donor_items
+
+    base_hash_1 = "abcdef0123456789"
+    base_hash_2 = "fedcba9876543210"
+    strong_dup_hash = _flip_lowest_bits(base_hash_1, 6)
+
+    hash_map = {
+        "https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/9600-kurtka-zimova-l": [
+            base_hash_1,
+            base_hash_2,
+        ],
+        "https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/601-kurtka-puhovik-l": [
+            strong_dup_hash,
+        ],
+    }
+
+    def mock_hash_fetcher(url: str) -> list[str]:
+        return list(hash_map.get(url, []))
+
+    checker = SoldChecker(
+        profile_store=store,
+        profile_scanner=mock_scanner,
+        gallery_hash_fetcher=mock_hash_fetcher,
+    )
+
+    with caplog.at_level(logging.INFO, logger="shafa_logger"):
+        sold_results = checker.audit_donor_profile(username, driver=MagicMock())
+
+    assert sold_results == []
+    mock_scanner.scan_target_account_listings.assert_not_called()
+
+    updated_profile = store.load_profile(username)
+    # Наша запись #600 осталась на своём ключе, активна и сохранила свою привязку #9600
+    assert "600" in updated_profile
+    assert updated_profile["600"]["my_item_id"] == "9600"
+    assert updated_profile["600"]["donor_state"] == "active"
+
+    # Чужая привязка у занятого дубля #601 НЕ перезаписана
+    assert "601" in updated_profile
+    assert updated_profile["601"]["my_item_id"] == "9601"
+    assert updated_profile["601"]["my_item_url"] == "https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/9601-kurtka-puhovik-l"
+    assert updated_profile["601"]["donor_state"] == "active"
+    assert updated_profile["601"]["donor_image_hashes"] == [strong_dup_hash]
+
+    found_dup_info_log = False
+    for record in caplog.records:
+        if (
+            "#600" in record.message
+            and "#601" in record.message
+            and "strong_phash_match" in record.message
+        ):
+            found_dup_info_log = True
+            break
+    assert found_dup_info_log is True
+
+    # Дополнительно проверяем, что при double_medium_phash_match (dist 10 и 11 > 8) занятый дубль НЕ срабатывает
+    medium_hash_1 = _flip_lowest_bits(base_hash_1, 10)
+    medium_hash_2 = _flip_lowest_bits(base_hash_2, 11)
+    store.save_donor_image_hashes(username, "601", [medium_hash_1, medium_hash_2])
+
+    mock_scanner.scan_target_account_listings.return_value = [
+        {
+            "item_id": "9600",
+            "url": "https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/9600-kurtka-zimova-l",
+            "title": "Куртка зимова тепла розмір L",
+            "price": "1300",
+        },
+        {
+            "item_id": "9601",
+            "url": "https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/9601-kurtka-puhovik-l",
+            "title": "Куртка пуховик оригінал розмір L",
+            "price": "1850",
+        },
+    ]
+
+    sold_after_medium = checker.audit_donor_profile(username, driver=MagicMock())
+    assert len(sold_after_medium) == 1
+    assert sold_after_medium[0]["donor_item_id"] == "600"
+    assert store.load_profile(username)["600"]["donor_state"] == "sold_or_deleted"
