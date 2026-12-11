@@ -192,6 +192,10 @@ class ProfileStore:
 
         disappeared_published = {}
         for old_id, entry in profile_data.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("audit_ignored") is True:
+                continue
             if entry.get("status") == "published" and old_id not in scanned_ids:
                 disappeared_published[old_id] = entry
 
@@ -534,11 +538,25 @@ class ProfileStore:
             return 0
 
         claimed_target_ids = set()
+        for _ignored_id, ignored_item in profile_data.items():
+            if not isinstance(ignored_item, dict):
+                continue
+            if ignored_item.get("audit_ignored") is True:
+                raw_ignored_my_id = ignored_item.get("my_item_id")
+                if raw_ignored_my_id is not None:
+                    ignored_my_id = str(raw_ignored_my_id).strip()
+                    if ignored_my_id:
+                        claimed_target_ids.add(ignored_my_id)
+
         matched_count = 0
         hashes_updated = False
         hash_on_publish = self._is_hash_images_on_publish_enabled()
 
         for _item_id, item in profile_data.items():
+            if not isinstance(item, dict):
+                continue
+            if item.get("audit_ignored") is True:
+                continue
             matched_target_item, _score, _reason = find_best_item_match(
                 item,
                 target_listings,

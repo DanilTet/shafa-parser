@@ -1613,3 +1613,123 @@ def test_audit_ignored_item_is_skipped_without_sold_or_phash(store, caplog):
             found_ignored_log = True
             break
     assert found_ignored_log is True
+
+
+def test_audit_ignored_my_item_id_is_protected_in_match_missing_items(store):
+    """
+    Проверяет, что в SoldChecker.match_missing_items my_item_id записи с audit_ignored=True
+    (даже если её donor_state='sold_or_deleted') попадает в claimed_user_ids
+    и не может быть захвачен другим пропавшим товаром без my_item_id при текстовом сопоставлении.
+    """
+    username = "lybuch"
+    store.upsert_scanned_items(
+        username,
+        [
+            {
+                "item_id": "9101",
+                "url": "https://shafa.ua/uk/women/shtany/dzhinsy/9101-dzhinsi-zhinochi-south-sini-xl",
+                "title": "Джинси жіночі South сині XL",
+                "price": "550",
+            },
+            {
+                "item_id": "9102",
+                "url": "https://shafa.ua/uk/women/shtany/dzhinsy/9102-dzhinsi-zhinochi-south-sini-xl",
+                "title": "Джинси жіночі South сині XL",
+                "price": "550",
+            },
+        ],
+    )
+    store.mark_item_status(
+        username,
+        "9101",
+        "published",
+        my_item_url="https://shafa.ua/uk/women/shtany/dzhinsy/777101-dzhinsi-zhinochi-south-sini-xl",
+        my_item_id="777101",
+    )
+    store.mark_item_status(
+        username,
+        "9102",
+        "published",
+    )
+
+    profile_data = store.load_profile(username)
+    profile_data["9101"]["audit_ignored"] = True
+    profile_data["9101"]["donor_state"] = "sold_or_deleted"
+    store.save_profile(username, profile_data)
+
+    missing_items = [store.load_profile(username)["9102"]]
+    user_listings = [
+        {
+            "item_id": "777101",
+            "url": "https://shafa.ua/uk/women/shtany/dzhinsy/777101-dzhinsi-zhinochi-south-sini-xl",
+            "title": "Джинси жіночі South сині XL",
+            "price": "550",
+        }
+    ]
+
+    checker = SoldChecker(profile_store=store, profile_scanner=MagicMock())
+    results = checker.match_missing_items(username, missing_items, user_listings)
+
+    assert len(results) == 1
+    assert results[0]["donor_item_id"] == "9102"
+    assert results[0]["is_active_on_my_account"] is False
+    assert results[0]["match_type"] == "not_in_cabinet"
+    assert results[0]["my_item_id"] != "777101"
+
+    updated_profile = store.load_profile(username)
+    assert updated_profile["9101"]["my_item_id"] == "777101"
+    assert updated_profile["9102"]["my_item_id"] is None
+
+
+def test_upsert_scanned_items_does_not_relink_audit_ignored_entry(store):
+    """
+    Проверяет, что ProfileStore.upsert_scanned_items не включает записи с audit_ignored=True
+    в disappeared_published и не перепривязывает их на похожую новинку донора.
+    """
+    username = "lybuch"
+    store.upsert_scanned_items(
+        username,
+        [
+            {
+                "item_id": "9201",
+                "url": "https://shafa.ua/uk/women/shtany/dzhinsy/9201-dzhinsi-zhinochi-papaya-4xl",
+                "title": "Джинси жіночі Papaya 4XL",
+                "price": "550",
+            }
+        ],
+    )
+    store.mark_item_status(
+        username,
+        "9201",
+        "published",
+        my_item_url="https://shafa.ua/uk/women/shtany/dzhinsy/888201-dzhinsi-zhinochi-papaya-4xl",
+        my_item_id="888201",
+    )
+
+    profile_data = store.load_profile(username)
+    profile_data["9201"]["audit_ignored"] = True
+    profile_data["9201"]["donor_state"] = "sold_or_deleted"
+    store.save_profile(username, profile_data)
+
+    new_count, total_count = store.upsert_scanned_items(
+        username,
+        [
+            {
+                "item_id": "9299",
+                "url": "https://shafa.ua/uk/women/shtany/dzhinsy/9299-dzhinsi-zhinochi-papaya-4xl",
+                "title": "Джинси жіночі Papaya 4XL",
+                "price": "550",
+            }
+        ],
+    )
+
+    assert new_count == 1
+    assert total_count == 2
+
+    updated_profile = store.load_profile(username)
+    assert "9201" in updated_profile
+    assert updated_profile["9201"]["audit_ignored"] is True
+    assert updated_profile["9201"]["donor_state"] == "sold_or_deleted"
+    assert updated_profile["9201"]["my_item_id"] == "888201"
+    assert "9299" in updated_profile
+    assert updated_profile["9299"]["status"] == "pending"

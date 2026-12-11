@@ -1,6 +1,7 @@
 from src.config import (
     AUDIT_MIN_DONOR_CATALOG_RATIO,
     AUDIT_MIN_TRACKED_FOR_RATIO_GUARD,
+    PHASH_MEDIUM_DISTANCE_THRESHOLD,
     PHASH_STRONG_DISTANCE_THRESHOLD,
 )
 from src.scraper.profile_scanner import ProfileScanner
@@ -284,7 +285,8 @@ class SoldChecker:
         Ленивый fallback-поиск перевыставления по pHash галереи фотографий.
         1. Сначала ищет среди свободных совместимых кандидатов донора:
            strong_phash_match (минимум 2 пары с dist <= PHASH_STRONG_DISTANCE_THRESHOLD
-           или 1 пара с dist <= 4, если в одной из галерей 1 фото) либо double_medium_phash_match (2x <= 12).
+           или 1 пара с dist <= 4, если в одной из галерей 1 фото) либо
+           double_medium_phash_match (3x <= 10, min_dist <= 6).
         2. Если среди свободных совпадений нет — делает второй проход по уже занятым активным
            совместимым кандидатам донора по тому же строгому strong_phash_match,
            помечая результат флагом is_claimed_duplicate.
@@ -338,7 +340,7 @@ class SoldChecker:
             owns_pending_batch = True
 
         try:
-            # Проход 1: свободные совместимые кандидаты донора (строгий strong_phash_match или 2x <= 12)
+            # Проход 1: свободные совместимые кандидаты донора (strong_phash_match или 3x <= 10, min_dist <= 6)
             for candidate in free_candidates:
                 cand_hashes = self._resolve_donor_candidate_hashes(
                     username=username,
@@ -543,12 +545,29 @@ class SoldChecker:
         # Резервируем ID тех перенесенных товаров, которые активны на витрине донора
         # и имеют реальную непустую привязку my_item_id, чтобы проданный похожий товар
         # не «украл» чужой живой ID, а пустые записи (my_item_id: null) оставались свободными.
+        # Также резервируем donor_id замороженных (audit_ignored) записей, если они живы на витрине донора.
         claimed_relisted_ids = set()
         for tracked in tracked_items:
-            tracked_id = str(tracked.get("item_id", "") or "").strip()
+            raw_tracked_id = tracked.get("item_id")
+            if raw_tracked_id is not None:
+                tracked_id = str(raw_tracked_id).strip()
+            else:
+                tracked_id = ""
             if tracked_id and tracked_id in live_donor_ids:
                 if _has_non_empty_my_item_id(tracked):
                     claimed_relisted_ids.add(tracked_id)
+
+        for entry_id, entry in profile_data.items():
+            if not isinstance(entry, dict):
+                continue
+            if _is_audit_ignored(entry):
+                raw_ignored_id = entry.get("item_id")
+                if raw_ignored_id is not None and str(raw_ignored_id).strip() != "":
+                    ignored_donor_id = str(raw_ignored_id).strip()
+                else:
+                    ignored_donor_id = str(entry_id).strip()
+                if ignored_donor_id and ignored_donor_id in live_donor_ids:
+                    claimed_relisted_ids.add(ignored_donor_id)
 
         missing_donor_items = []
         relisted_count = 0
@@ -632,8 +651,8 @@ class SoldChecker:
                                 f"('{item.get('title', '')}') под новым ID #{relisted_id} "
                                 f"('{phash_candidate.get('title', '')}', {phash_candidate.get('url', '')}) | "
                                 f"min_dist={match_metrics.min_distance}, "
-                                f"пар<=8: {match_metrics.strong_matches}, "
-                                f"пар<=12: {match_metrics.medium_matches} ({match_metrics.reason})"
+                                f"пар<={PHASH_STRONG_DISTANCE_THRESHOLD}: {match_metrics.strong_matches}, "
+                                f"пар<={PHASH_MEDIUM_DISTANCE_THRESHOLD}: {match_metrics.medium_matches} ({match_metrics.reason})"
                             )
                             self.profile_store.relink_donor_item(username, item_id, phash_candidate)
                     else:
@@ -794,21 +813,24 @@ class SoldChecker:
                 missing_own_my_ids.add(str(m_my_id))
 
         # Защищаем товары в личном кабинете, которые привязаны к другим АКТИВНЫМ вещам донора
+        # или к замороженным записям (audit_ignored), чтобы пропавшие товары не перехватили их my_item_id.
         claimed_user_ids = set()
         profile_data = self.profile_store.load_profile(donor_username)
         for entry_id, entry in profile_data.items():
+            if not isinstance(entry, dict):
+                continue
             if str(entry_id) in missing_donor_ids:
                 continue
-            if _is_audit_ignored(entry):
-                continue
-            if entry.get("status") != "published":
-                continue
-            if entry.get("donor_state") == "sold_or_deleted":
-                continue
+            is_ignored = _is_audit_ignored(entry)
+            if not is_ignored:
+                if entry.get("status") != "published":
+                    continue
+                if entry.get("donor_state") == "sold_or_deleted":
+                    continue
             active_my_id = entry.get("my_item_id")
-            if active_my_id:
-                active_my_id_str = str(active_my_id)
-                if active_my_id_str not in missing_own_my_ids:
+            if active_my_id is not None:
+                active_my_id_str = str(active_my_id).strip()
+                if active_my_id_str and active_my_id_str not in missing_own_my_ids:
                     claimed_user_ids.add(active_my_id_str)
 
         results = []
