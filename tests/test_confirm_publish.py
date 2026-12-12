@@ -151,3 +151,33 @@ def test_confirm_publish_fallback_returns_non_new_url():
 
         result = poster.confirm_publish()
         assert result == "https://shafa.ua/uk/men/futbolki/217094977-polo-charles"
+
+
+# ─────────────────────────────────────────────────────────────
+# Тест 6: confirm_publish — запрет считать /uk/clothes успешной публикацией
+# ─────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("bad_url", [
+    "https://shafa.ua/uk/clothes",
+    "https://shafa.ua/uk/clothes?page=1",
+    "https://shafa.ua/uk/new",
+    "https://shafa.ua/uk/new/223050455/thanks",
+    "https://shafa.ua/uk/p/223050455",
+    "https://shafa.ua/uk/my/clothes",
+])
+def test_confirm_publish_rejects_non_product_fallback_url(bad_url):
+    """При ошибке публикации fallback URL вроде /uk/clothes не должен возвращаться как успех."""
+    with patch("src.browser.manager.webdriver.Chrome"):
+        from src.publisher.poster import ShafaPoster, is_valid_published_product_url
+        assert is_valid_published_product_url(bad_url) is False
+
+        poster = ShafaPoster.__new__(ShafaPoster)
+        mock_driver = MagicMock()
+        type(mock_driver).current_url = PropertyMock(return_value=bad_url)
+        poster.driver = mock_driver
+        poster.hidden_mode = True
+
+        poster.wait = MagicMock()
+        poster.wait.until.side_effect = TimeoutException("Publish button not found")
+
+        result = poster.confirm_publish()
+        assert result is None

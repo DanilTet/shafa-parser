@@ -59,9 +59,26 @@ from src.utils.brand_utils import (
 from src.utils.logger import logger
 from src.publisher.category_matcher import (
     detect_gender_profile,
-    score_category_candidate,
     get_category_synonyms,
+    is_valid_category_candidate,
+    score_category_candidate,
 )
+
+
+def is_valid_published_product_url(url: str | None) -> bool:
+    """Проверяет, что URL является финальной страницей созданного товара на Shafa."""
+    if not url:
+        return False
+    url_text = str(url).strip()
+    url_lower = url_text.lower()
+    if "shafa.ua" not in url_lower:
+        return False
+    if "/new" in url_lower or "/thanks" in url_lower or "/p/" in url_lower:
+        return False
+    match = re.search(r"/(\d+)-[a-zA-Z0-9_-]+", url_text)
+    if match is None:
+        return False
+    return True
 
 
 _KEYWORD_JUNK_PUNCT_RE = re.compile(r'[,;:#·•|/\\"()\[\]{}«»<>]+')
@@ -336,8 +353,12 @@ class ShafaPoster:
         # Ожидаем подгрузку блока рекомендаций сервером Shafa (до 4 сек)
         for _ in range(8):
             try:
-                rec_buttons = self.driver.find_elements(By.XPATH, rec_xpath)
-                rec_buttons = [b for b in rec_buttons if b.is_displayed()]
+                raw_buttons = self.driver.find_elements(By.XPATH, rec_xpath)
+                visible_buttons = []
+                for btn in raw_buttons:
+                    if btn.is_displayed():
+                        visible_buttons.append(btn)
+                rec_buttons = visible_buttons
                 if rec_buttons:
                     break
             except Exception:
@@ -350,13 +371,25 @@ class ShafaPoster:
             for btn in rec_buttons:
                 try:
                     p_tags = btn.find_elements(By.TAG_NAME, "p")
+                    btn_title = ""
+                    btn_path = ""
                     if p_tags:
                         btn_title = p_tags[0].text.strip()
-                        btn_path = p_tags[1].text.strip() if len(p_tags) > 1 else ""
+                        if len(p_tags) > 1:
+                            btn_path = p_tags[1].text.strip()
                     else:
-                        lines = [line.strip() for line in btn.text.split("\n") if line.strip()]
-                        btn_title = lines[0] if lines else ""
-                        btn_path = lines[1] if len(lines) > 1 else ""
+                        lines = []
+                        for raw_line in btn.text.split("\n"):
+                            clean_line = raw_line.strip()
+                            if clean_line:
+                                lines.append(clean_line)
+                        if lines:
+                            btn_title = lines[0]
+                        if len(lines) > 1:
+                            btn_path = lines[1]
+
+                    if not is_valid_category_candidate(btn_title, btn_path):
+                        continue
 
                     score = score_category_candidate(btn_title, btn_path, target_categories, gender)
                     candidates.append((score, btn, btn_title, btn_path))
@@ -1061,12 +1094,11 @@ class ShafaPoster:
 
             def _is_final_product_url(d):
                 url = d.current_url
-                if "/p/" in url or "/new" in url or "/thanks" in url:
+                if not is_valid_published_product_url(url):
                     return False
-                if extracted_id and extracted_id in url:
-                    return True
-                # Fallback: любой шафа-URL не из /new и не /p/
-                return "shafa.ua" in url and "/new" not in url and "/p/" not in url
+                if extracted_id and extracted_id not in url:
+                    return False
+                return True
 
             try:
                 _WDW(self.driver, CONFIRM_FINAL_URL_TIMEOUT).until(_is_final_product_url)
@@ -1074,17 +1106,26 @@ class ShafaPoster:
                 pass
 
             final_url = self.driver.current_url
+            if not is_valid_published_product_url(final_url):
+                logger.error(
+                    f"❌ После публикации получен невалидный URL (не страница товара): {final_url}"
+                )
+                return None
+
             logger.info(f"✅ Товар опубликован! URL: {final_url}")
             return final_url
 
         except Exception as e:
             logger.error(f"Ошибка в процессе подтверждения публикации: {e}")
-            # Fallback: берём что есть в current_url если это не форма
+            # Fallback допустим ТОЛЬКО если браузер уже реально оказался на странице созданного товара
             try:
                 fallback_url = self.driver.current_url
-                if "shafa.ua" in fallback_url and "/new" not in fallback_url:
-                    logger.warning(f"⚠️ Используем fallback URL: {fallback_url}")
+                if is_valid_published_product_url(fallback_url):
+                    logger.warning(f"⚠️ Используем fallback URL созданного товара: {fallback_url}")
                     return fallback_url
+                logger.warning(
+                    f"⚠️ Fallback URL отклонён (не является страницей созданного товара): {fallback_url}"
+                )
             except Exception:
                 pass
             return None

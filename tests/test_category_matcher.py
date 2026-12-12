@@ -1,5 +1,6 @@
 from src.publisher.category_matcher import (
     detect_gender_profile,
+    is_valid_category_candidate,
     score_category_candidate,
 )
 
@@ -98,3 +99,47 @@ def test_womens_dress():
         gender=gender
     )
     assert score_mens < 0
+
+
+def test_detect_gender_profile_womens_mango_and_word_boundaries():
+    """Женская рубашка Mango и слова с подстрокой man (mango, woman, roman) не должны давать 'men'."""
+    title_mango = "Сорочка жіноча mango зелена m бавовна"
+    cats_mango = ["Сорочки", "Жіночий одяг", "Сорочки та блузи"]
+    assert detect_gender_profile(title_mango, cats_mango) == "women"
+
+    # Даже без явной категории 'Жіночий одяг' подстрока 'man' в 'mango' не должна давать 'men'
+    assert detect_gender_profile(title_mango, ["Сорочки"]) == "women"
+    assert detect_gender_profile("Рубашка mango зеленая", ["Сорочки"]) == "unknown"
+    assert detect_gender_profile("Платье roman originals", ["Сукні"]) == "unknown"
+    assert detect_gender_profile("Shirt woman cotton", ["Сорочки"]) == "women"
+
+    # Жёсткий приоритет явных категорий донора
+    assert detect_gender_profile("Рубашка men style", ["Сорочки", "Жіночий одяг"]) == "women"
+    assert detect_gender_profile("Куртка woman style", ["Куртки", "Чоловічий одяг"]) == "men"
+    assert detect_gender_profile("Кофта women style", ["Кофти", "Дитячий одяг"]) == "kids"
+
+
+def test_filter_empty_pathless_and_system_category_candidates():
+    """Пустые элементы '' [], кнопки без пути и системные кнопки невалидны и не получают положительный балл."""
+    target_cats = ["Сорочки", "Жіночий одяг", "Сорочки та блузи"]
+
+    invalid_cases = [
+        ("", ""),
+        ("   ", "   "),
+        ("Сорочки", ""),
+        ("", "Жіночий одяг/Сорочки та блузи"),
+        ("Додати товар", "Навігація"),
+        ("Каталог", "Меню"),
+        ("Додати річ", "Форма"),
+    ]
+    for btn_title, btn_path in invalid_cases:
+        assert is_valid_category_candidate(btn_title, btn_path) is False
+        score = score_category_candidate(
+            btn_title=btn_title,
+            btn_path=btn_path,
+            target_categories=target_cats,
+            gender="women",
+        )
+        assert score < 0
+
+    assert is_valid_category_candidate("Сорочки", "Жіночий одяг/Сорочки та блузи/Сорочки") is True

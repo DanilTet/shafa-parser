@@ -3,24 +3,121 @@
 проверки гендера (хлебных крошек) и оценки релевантности рекомендаций.
 """
 
+import re
+
 from src.dictionaries import CATEGORY_SYNONYMS, ROOT_CATEGORY_MAPPINGS
+
+
+SYSTEM_CATEGORY_BUTTON_TEXTS = (
+    "додати товар",
+    "каталог",
+    "додати річ",
+    "добавить товар",
+    "добавить вещь",
+)
+
+KIDS_CYRILLIC_MARKERS = (
+    "дитяч",
+    "діт",
+    "детск",
+    "детям",
+    "хлопчик",
+    "дівчат",
+    "мальчик",
+    "девочк",
+)
+
+WOMEN_CYRILLIC_MARKERS = (
+    "жіноч",
+    "жінк",
+    "женск",
+    "женщин",
+)
+
+MEN_CYRILLIC_MARKERS = (
+    "чоловіч",
+    "чоловік",
+    "мужск",
+    "мужчин",
+)
+
+
+def _contains_any_substring(text: str, markers: tuple[str, ...]) -> bool:
+    for marker in markers:
+        if marker in text:
+            return True
+    return False
+
+
+def _detect_gender_in_text(text: str) -> str | None:
+    clean_text = str(text or "").strip().lower()
+    if not clean_text:
+        return None
+
+    # Дети имеют высший приоритет (детская одежда для мальчика/девочки)
+    if _contains_any_substring(clean_text, KIDS_CYRILLIC_MARKERS):
+        return "kids"
+    if re.search(r"\bkids\b", clean_text):
+        return "kids"
+
+    if _contains_any_substring(clean_text, WOMEN_CYRILLIC_MARKERS):
+        return "women"
+    if re.search(r"\b(?:women|woman)\b", clean_text):
+        return "women"
+
+    if _contains_any_substring(clean_text, MEN_CYRILLIC_MARKERS):
+        return "men"
+    if re.search(r"\b(?:men|man)\b", clean_text):
+        return "men"
+
+    return None
 
 
 def detect_gender_profile(title: str, categories: list[str]) -> str:
     """
     Определяет гендерную направленность товара ('men', 'women', 'kids', 'unknown')
-    по названию и оригинальным категориям.
+    по явным категориям донора (приоритет) и названию.
     """
-    text = (str(title) + " " + " ".join(str(c) for c in categories)).lower()
+    # 1. Жёсткий приоритет явных категорий донора (Жіночий одяг / Чоловічий одяг / Дитячий одяг)
+    if categories:
+        cat_parts = []
+        for cat in categories:
+            cat_str = str(cat or "").strip()
+            if cat_str:
+                cat_parts.append(cat_str)
+        categories_text = " ".join(cat_parts)
+        cat_gender = _detect_gender_in_text(categories_text)
+        if cat_gender is not None:
+            return cat_gender
 
-    # Дети имеют высший приоритет (детская одежда для мальчика/девочки)
-    if any(k in text for k in ["дитяч", "діт", "детск", "детям", "kids", "хлопчик", "дівчат", "мальчик", "девочк"]):
-        return "kids"
-    if any(k in text for k in ["чоловіч", "чоловік", "мужск", "мужчин", "men", "man"]):
-        return "men"
-    if any(k in text for k in ["жіноч", "жінк", "женск", "женщин", "women", "woman"]):
-        return "women"
+    # 2. Резервное определение по заголовку товара
+    title_gender = _detect_gender_in_text(title)
+    if title_gender is not None:
+        return title_gender
+
     return "unknown"
+
+
+def is_valid_category_candidate(btn_title: str, btn_path: str) -> bool:
+    """
+    Проверяет, является ли кнопка валидным кандидатом рекомендованной категории.
+    Отбрасывает пустые элементы, элементы без пути категорий и системные кнопки.
+    """
+    title_clean = str(btn_title or "").strip()
+    path_clean = str(btn_path or "").strip()
+
+    if not title_clean:
+        return False
+    if not path_clean:
+        return False
+
+    title_lower = title_clean.lower()
+    path_lower = path_clean.lower()
+    for sys_text in SYSTEM_CATEGORY_BUTTON_TEXTS:
+        if title_lower == sys_text or path_lower == sys_text:
+            return False
+
+    return True
 
 
 def get_category_synonyms(cat_name: str) -> set[str]:
@@ -50,8 +147,11 @@ def get_category_synonyms(cat_name: str) -> set[str]:
 def score_category_candidate(btn_title: str, btn_path: str, target_categories: list[str], gender: str) -> float:
     """
     Оценивает релевантность кнопки категории.
-    Возвращает числовой балл. Если балл < 0 — кандидат не подходит (несовместимый гендер).
+    Возвращает числовой балл. Если балл < 0 — кандидат не подходит (невалидный или несовместимый гендер).
     """
+    if not is_valid_category_candidate(btn_title, btn_path):
+        return -1000.0
+
     title_clean = str(btn_title).strip().lower()
     path_clean = str(btn_path).strip().lower()
     combined = f"{title_clean} {path_clean}"
@@ -59,28 +159,36 @@ def score_category_candidate(btn_title: str, btn_path: str, target_categories: l
     # 1. Проверка гендера / раздела по хлебным крошкам
     if gender == "men":
         # Если товар строго мужской, исключаем женские и детские разделы
-        forbidden_men = ["женск", "жіноч", "детск", "дитяч", "беременных", "вагітних", "дівчат", "девоч"]
-        if any(w in combined for w in forbidden_men):
+        forbidden_men = ("женск", "жіноч", "детск", "дитяч", "беременных", "вагітних", "дівчат", "девоч")
+        if _contains_any_substring(combined, forbidden_men):
             return -100.0
     elif gender == "women":
-        forbidden_women = ["мужск", "чоловіч", "детск", "дитяч", "хлопчик", "мальчик"]
-        if any(w in combined for w in forbidden_women):
+        forbidden_women = ("мужск", "чоловіч", "детск", "дитяч", "хлопчик", "мальчик")
+        if _contains_any_substring(combined, forbidden_women):
             return -100.0
     elif gender == "kids":
         # Для детских вещей разделы только для взрослых не подходят
-        if not any(w in combined for w in ["детск", "дитяч", "kids", "діт", "мальчик", "девоч", "хлопчик", "дівчат"]):
-            if any(w in combined for w in ["мужск", "чоловіч", "женск", "жіноч"]):
+        kids_path_markers = ("детск", "дитяч", "діт", "мальчик", "девоч", "хлопчик", "дівчат")
+        is_kids_candidate = _contains_any_substring(combined, kids_path_markers)
+        if not is_kids_candidate and re.search(r"\bkids\b", combined):
+            is_kids_candidate = True
+        if not is_kids_candidate:
+            adult_markers = ("мужск", "чоловіч", "женск", "жіноч")
+            if _contains_any_substring(combined, adult_markers):
                 return -50.0
 
     score = 0.0
 
     # Бонус за прямое указание гендера в пути
-    if gender == "men" and any(w in path_clean for w in ["мужск", "чоловіч", "men"]):
-        score += 40.0
-    elif gender == "women" and any(w in path_clean for w in ["женск", "жіноч", "women"]):
-        score += 40.0
-    elif gender == "kids" and any(w in path_clean for w in ["детск", "дитяч", "kids", "діт"]):
-        score += 40.0
+    if gender == "men":
+        if _contains_any_substring(path_clean, ("мужск", "чоловіч")) or re.search(r"\bmen\b", path_clean):
+            score += 40.0
+    elif gender == "women":
+        if _contains_any_substring(path_clean, ("женск", "жіноч")) or re.search(r"\bwomen\b", path_clean):
+            score += 40.0
+    elif gender == "kids":
+        if _contains_any_substring(path_clean, ("детск", "дитяч", "діт")) or re.search(r"\bkids\b", path_clean):
+            score += 40.0
 
     # 2. Сопоставление целевых категорий
     if not target_categories:
@@ -92,8 +200,15 @@ def score_category_candidate(btn_title: str, btn_path: str, target_categories: l
     # 2.1 Проверка соответствия заголовка кнопки (листовой категории)
     if title_clean in leaf_synonyms:
         score += 100.0
-    elif any(s in title_clean or title_clean in s for s in leaf_synonyms if len(s) >= 4):
-        score += 80.0
+    else:
+        partial_leaf_match = False
+        for syn in leaf_synonyms:
+            if len(syn) >= 4:
+                if syn in title_clean or title_clean in syn:
+                    partial_leaf_match = True
+                    break
+        if partial_leaf_match:
+            score += 80.0
 
     # 2.2 Проверка наличия целевых категорий в полном пути (хлебных крошках)
     for cat in target_categories:
@@ -104,7 +219,13 @@ def score_category_candidate(btn_title: str, btn_path: str, target_categories: l
                 score += 30.0
                 matched = True
                 break
-            elif any(part.strip() in path_clean for part in syn.split() if len(part.strip()) >= 5):
+            part_matched = False
+            for part in syn.split():
+                clean_part = part.strip()
+                if len(clean_part) >= 5 and clean_part in path_clean:
+                    part_matched = True
+                    break
+            if part_matched:
                 score += 15.0
                 matched = True
                 break
