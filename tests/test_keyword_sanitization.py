@@ -22,6 +22,7 @@ def test_prepare_keyword_tags_removes_commas_and_empty_items():
         "Поло, Polo Ralph Lauren",
         " , ",
         "#",
+        "Поло",
     ]
     cleaned = prepare_keyword_tags(raw_tags)
 
@@ -30,18 +31,24 @@ def test_prepare_keyword_tags_removes_commas_and_empty_items():
         "polo ralph lauren",
         "Поло Polo Ralph Lauren",
     ]
+    seen_lower = set()
     for tag in cleaned:
         assert tag != ""
         assert "," not in tag
+        tag_lower = tag.lower()
+        assert tag_lower not in seen_lower
+        seen_lower.add(tag_lower)
 
 
 def test_sanitize_keyword_tag_strips_junk_punctuation_and_normalizes_spaces():
     assert sanitize_keyword_tag("Поло,") == "Поло"
     assert sanitize_keyword_tag("Поло; : # · • | / \\ \"бренд\"") == "Поло бренд"
+    assert sanitize_keyword_tag("(Поло) [Ralph] {Lauren} «оригінал»") == "Поло Ralph Lauren оригінал"
     assert sanitize_keyword_tag("... - Поло - ...") == "Поло"
     assert sanitize_keyword_tag("  T-shirt   Ralph   Lauren  ") == "T-shirt Ralph Lauren"
     assert sanitize_keyword_tag(" , ") == ""
     assert sanitize_keyword_tag("#") == ""
+    assert sanitize_keyword_tag("() [] {}") == ""
     assert sanitize_keyword_tag("--- ... ---") == ""
     assert sanitize_keyword_tag("") == ""
     assert sanitize_keyword_tag(None) == ""

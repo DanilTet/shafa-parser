@@ -64,7 +64,7 @@ from src.publisher.category_matcher import (
 )
 
 
-_KEYWORD_JUNK_PUNCT_RE = re.compile(r'[,;:#·•|/\\"]+')
+_KEYWORD_JUNK_PUNCT_RE = re.compile(r'[,;:#·•|/\\"()\[\]{}«»<>]+')
 _KEYWORD_MULTI_SPACE_RE = re.compile(r"\s+")
 _KEYWORD_EDGE_STRIP_CHARS = " .-–—"
 
