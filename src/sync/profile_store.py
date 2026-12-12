@@ -538,15 +538,14 @@ class ProfileStore:
             return 0
 
         claimed_target_ids = set()
-        for _ignored_id, ignored_item in profile_data.items():
-            if not isinstance(ignored_item, dict):
+        for _existing_id, existing_item in profile_data.items():
+            if not isinstance(existing_item, dict):
                 continue
-            if ignored_item.get("audit_ignored") is True:
-                raw_ignored_my_id = ignored_item.get("my_item_id")
-                if raw_ignored_my_id is not None:
-                    ignored_my_id = str(raw_ignored_my_id).strip()
-                    if ignored_my_id:
-                        claimed_target_ids.add(ignored_my_id)
+            raw_existing_my_id = existing_item.get("my_item_id")
+            if raw_existing_my_id is not None:
+                existing_my_id = str(raw_existing_my_id).strip()
+                if existing_my_id:
+                    claimed_target_ids.add(existing_my_id)
 
         matched_count = 0
         hashes_updated = False
@@ -557,6 +556,10 @@ class ProfileStore:
                 continue
             if item.get("audit_ignored") is True:
                 continue
+            raw_item_my_id = item.get("my_item_id")
+            if item.get("status") == "published" and raw_item_my_id is not None:
+                if str(raw_item_my_id).strip():
+                    continue
             matched_target_item, _score, _reason = find_best_item_match(
                 item,
                 target_listings,

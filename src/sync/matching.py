@@ -618,7 +618,13 @@ def compare_items(
     if type_a is not None and type_b is not None and type_a != type_b:
         return False, 0.0, "different_garment_type"
 
-    # 2. Проверка уже привязанного my_item_id (с защитой по типу одежды выше)
+    # 2. Проверка конфликта пола (male vs female; unisex и неопределённый пол не блокируются)
+    gender_a = detect_item_gender(item_a)
+    gender_b = detect_item_gender(item_b)
+    if gender_a is not None and gender_b is not None and gender_a != gender_b:
+        return False, 0.0, "different_genders"
+
+    # 3. Проверка уже привязанного my_item_id (с защитой по типу одежды и полу выше)
     if allow_cached_my_id:
         saved_my_id = item_a.get("my_item_id")
         candidate_id = item_b.get("item_id")

@@ -130,6 +130,51 @@ def test_detect_garment_type_handles_compound_categories_and_brand_polo():
     assert detect_garment_type("T-shirt Nike чорна M") == "futbolka"
 
 
+def test_compare_items_blocks_conflicting_genders_across_all_modes():
+    """
+    Мужские и женские джинсы Levi's одного размера L не должны матчиться
+    ни в reconcile, ни в audit, ни в relist; при этом unisex / неопределённый пол не блокируются.
+    """
+    womens_jeans = {
+        "item_id": "219142181",
+        "url": "https://shafa.ua/uk/item/219142181-dzhinsi-zhinochi-levis-temno-sini-l-bavovna-denim",
+        "title": "Джинси жіночі levi's темно-сині l бавовна (денім",
+        "price": "500",
+    }
+    mens_jeans = {
+        "item_id": "222255205",
+        "url": "https://shafa.ua/uk/item/222255205-dzhinsi-cholovichi-levis-sini-rozmir-l-bavovna-elastan",
+        "title": "Джинси чоловічі levi's сині розмір l бавовна еластан",
+        "price": "500",
+    }
+    unisex_jeans = {
+        "item_id": "222255206",
+        "url": "https://shafa.ua/uk/item/222255206-dzhinsi-unisex-levis-sini-rozmir-l-bavovna-elastan",
+        "title": "Джинси унісекс levi's сині розмір l бавовна еластан",
+        "price": "500",
+    }
+
+    for mode in ("reconcile", "audit", "relist"):
+        matched, score, reason = compare_items(
+            womens_jeans,
+            mens_jeans,
+            mode=mode,
+            allow_cached_my_id=False,
+        )
+        assert matched is False
+        assert score == 0.0
+        assert reason == "different_genders"
+
+    unisex_matched, _unisex_score, unisex_reason = compare_items(
+        mens_jeans,
+        unisex_jeans,
+        mode="relist",
+        allow_cached_my_id=False,
+    )
+    assert unisex_matched is True
+    assert unisex_reason != "different_genders"
+
+
 def test_reconcile_listings_blocks_blouse_and_jeans_with_reserve_titles(store):
     """
     Регрессионный тест реального бага из базы elena_tet.json:
@@ -192,6 +237,89 @@ def test_reconcile_listings_blocks_blouse_and_jeans_with_reserve_titles(store):
     assert saved["216875864"]["my_item_id"] == "216999111"
     assert saved["216826358"]["status"] == "pending"
     assert saved["216826358"]["my_item_id"] is None
+
+
+def test_reconcile_listings_does_not_steal_or_duplicate_claimed_my_item_id(store):
+    """
+    Автосверка не должна перехватывать my_item_id у уже привязанной published-записи
+    (даже если pending-запись стоит раньше в словаре профиля) и не должна
+    перезаписывать существующие привязки published-записей.
+    """
+    username = "donor_reconcile_no_dups"
+    store.save_profile(username, {
+        # Стоит РАНЬШЕ в словаре профиля и подходит под то же объявление кабинета #990001
+        "300001": {
+            "item_id": "300001",
+            "url": "https://shafa.ua/uk/men/rubashki/rubashki/300001-sorochka-cholovicha-gap-bila-rozmir-m-bavovna",
+            "title": "Сорочка чоловіча gap, біла, розмір m, 100% бавовна",
+            "price": "350",
+            "status": "pending",
+            "donor_state": "active",
+            "my_item_url": None,
+            "my_item_id": None,
+        },
+        # Уже привязанная published-запись, владеющая my_item_id="990001"
+        "300002": {
+            "item_id": "300002",
+            "url": "https://shafa.ua/uk/men/rubashki/rubashki/300002-sorochka-cholovicha-gap-bila-rozmir-m-bavovna",
+            "title": "Сорочка чоловіча gap, біла, розмір m, 100% бавовна",
+            "price": "350",
+            "status": "published",
+            "donor_state": "active",
+            "my_item_url": "https://shafa.ua/uk/men/rubashki/rubashki/990001-sorochka-cholovicha-gap-bila-rozmir-m-bavovna",
+            "my_item_id": "990001",
+            "published_at": "2026-08-31 00:38:53",
+        },
+        # Свободная pending-запись для проверки, что обычная привязка свободного ID работает
+        "300003": {
+            "item_id": "300003",
+            "url": "https://shafa.ua/uk/men/kurtki/300003-kurtka-zara-chorna-rozmir-l",
+            "title": "Куртка Zara чорна розмір L",
+            "price": "1200",
+            "status": "pending",
+            "donor_state": "active",
+            "my_item_url": None,
+            "my_item_id": None,
+        },
+    })
+
+    cabinet_listings = [
+        # Уже занято записью #300002
+        {
+            "item_id": "990001",
+            "url": "https://shafa.ua/uk/men/rubashki/rubashki/990001-sorochka-cholovicha-gap-bila-rozmir-m-bavovna",
+            "slug": "sorochka-cholovicha-gap-bila-rozmir-m-bavovna",
+            "title": "Сорочка чоловіча gap, біла, розмір m, 100% бавовна",
+        },
+        # Свободное объявление для #300003
+        {
+            "item_id": "990002",
+            "url": "https://shafa.ua/uk/men/kurtki/990002-kurtka-zara-chorna-rozmir-l",
+            "slug": "kurtka-zara-chorna-rozmir-l",
+            "title": "Куртка Zara чорна розмір L",
+        },
+    ]
+
+    matched_count = store.reconcile_listings(username, cabinet_listings)
+    assert matched_count == 1
+
+    saved = store.load_profile(username)
+    assert saved["300001"]["status"] == "pending"
+    assert saved["300001"]["my_item_id"] is None
+    assert saved["300002"]["status"] == "published"
+    assert saved["300002"]["my_item_id"] == "990001"
+    assert saved["300003"]["status"] == "published"
+    assert saved["300003"]["my_item_id"] == "990002"
+
+    # Гарантия отсутствия дублей my_item_id в профиле
+    seen_my_ids = set()
+    for _donor_id, entry in saved.items():
+        raw_my_id = entry.get("my_item_id")
+        if raw_my_id is not None:
+            my_id_str = str(raw_my_id).strip()
+            if my_id_str:
+                assert my_id_str not in seen_my_ids
+                seen_my_ids.add(my_id_str)
 
 
 # =============================================================================
