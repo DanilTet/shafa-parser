@@ -148,7 +148,9 @@ class ShafaPoster:
         use_secondary_monitor: bool = True,
         hidden_mode: bool = False,
         browser_manager: BrowserManager = None,
+        headless: bool = False,
     ):
+        self.headless = bool(headless)
         self.hidden_mode = hidden_mode
         self.use_secondary_monitor = use_secondary_monitor
         self._owns_browser = False
@@ -162,6 +164,7 @@ class ShafaPoster:
             self.browser = BrowserManager(
                 use_secondary_monitor=use_secondary_monitor,
                 hidden_mode=hidden_mode,
+                headless=headless,
             )
             self._owns_browser = True
 

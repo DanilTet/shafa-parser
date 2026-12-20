@@ -26,6 +26,13 @@ CHROME_PROFILE_PATH = os.path.join(DATA_DIR, "chrome_profile")
 # Папка для реестров синхронизации профилей
 SYNC_PROFILES_DIR = os.path.join(DATA_DIR, "sync_profiles")
 
+# Очередь и lock-файлы Telegram-бота и общего воркера Chrome
+TG_QUEUE_PATH = os.path.join(DATA_DIR, "tg_queue.json")
+TG_RUNNER_STATE_PATH = os.path.join(DATA_DIR, "tg_state.json")
+CHROME_WORKER_LOCK_PATH = os.path.join(DATA_DIR, "chrome_worker.lock")
+TG_BOT_INSTANCE_LOCK_PATH = os.path.join(DATA_DIR, "tg_bot.lock")
+TG_DEBOUNCE_SECONDS = 6.0
+
 # Логирование
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 LOG_FILE_PATH = os.path.join(LOG_DIR, "shafa.log")

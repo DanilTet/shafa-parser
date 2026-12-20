@@ -11,6 +11,7 @@ from src.config import (
     HIDDEN_WINDOW_WIDTH,
     HIDDEN_WINDOW_X,
     HIDDEN_WINDOW_Y,
+    HTTP_USER_AGENT,
     SELECTOR_AUTH_FORM_OR_PROFILE_XPATH,
     SELECTOR_AUTH_LOGIN_BUTTON_XPATH,
     SELENIUM_WAIT_TIMEOUT,
@@ -63,9 +64,11 @@ class BrowserManager:
         hidden_mode: bool = False,
         profile_path: str = None,
         auto_start: bool = True,
+        headless: bool = False,
     ):
         self.driver = None
         self.wait = None
+        self.headless = bool(headless)
         self.hidden_mode = hidden_mode
         self.use_secondary_monitor = use_secondary_monitor
         if profile_path is None:
@@ -92,7 +95,12 @@ class BrowserManager:
         options.add_experimental_option("excludeSwitches", ["enable-logging"])
 
         target_monitor = None
-        if self.hidden_mode:
+        if self.headless:
+            logger.info("👻 Headless-режим: Chrome запущен без графического окна.")
+            options.add_argument("--headless=new")
+            options.add_argument("--window-size=1920,1080")
+            options.add_argument(f"--user-agent={HTTP_USER_AGENT}")
+        elif self.hidden_mode:
             logger.info("🫥 Скрытый режим: браузер запущен в фоне (без отображения на экране).")
             options.add_argument(f"--window-position={HIDDEN_WINDOW_X},{HIDDEN_WINDOW_Y}")
             options.add_argument(f"--window-size={HIDDEN_WINDOW_WIDTH},{HIDDEN_WINDOW_HEIGHT}")
@@ -130,7 +138,9 @@ class BrowserManager:
                 raise RuntimeError(user_msg) from err
             raise
 
-        if self.hidden_mode:
+        if self.headless:
+            pass
+        elif self.hidden_mode:
             try:
                 self.driver.set_window_position(HIDDEN_WINDOW_X, HIDDEN_WINDOW_Y)
             except Exception:
@@ -154,6 +164,8 @@ class BrowserManager:
     def reveal_window(self, use_secondary_monitor: bool = None):
         """Мгновенно перемещает и разворачивает скрытый браузер на целевой монитор."""
         if self.driver is None:
+            return
+        if self.headless:
             return
 
         use_secondary = self.use_secondary_monitor

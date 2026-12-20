@@ -11,3 +11,5 @@ thing-info.json
 REFACTORING_PLAN.md
 .DS_Store
 Thumbs.db
+.env
+data/tg_queue.json

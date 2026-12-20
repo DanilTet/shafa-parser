@@ -1,5 +1,6 @@
 import logging
 import os
+import sys
 from logging.handlers import RotatingFileHandler
 
 from src.config import LOG_BACKUP_COUNT, LOG_DIR, LOG_FILE_PATH, LOG_MAX_BYTES
@@ -14,15 +15,16 @@ def setup_logger():
     if project_logger.handlers:
         return project_logger
 
-    # Вывод в консоль
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.INFO)
-    console_formatter = logging.Formatter(
-        "%(asctime)s | %(levelname)s | %(message)s",
-        datefmt="%H:%M:%S"
-    )
-    console_handler.setFormatter(console_formatter)
-    project_logger.addHandler(console_handler)
+    # Вывод в консоль (только если поток stderr существует; при pythonw.exe он равен None)
+    if sys.stderr is not None:
+        console_handler = logging.StreamHandler(sys.stderr)
+        console_handler.setLevel(logging.INFO)
+        console_formatter = logging.Formatter(
+            "%(asctime)s | %(levelname)s | %(message)s",
+            datefmt="%H:%M:%S"
+        )
+        console_handler.setFormatter(console_formatter)
+        project_logger.addHandler(console_handler)
 
     # Запись в ротируемый файл (до 5 МБ, 3 архивных файла, UTF-8)
     try:

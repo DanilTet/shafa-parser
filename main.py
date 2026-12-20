@@ -8,6 +8,7 @@ import tkinter.messagebox as messagebox
 import customtkinter as ctk
 
 from src.config import (
+    CHROME_WORKER_LOCK_PATH,
     CROPPED_FOLDER,
     GUI_LOG_MAX_LINES,
     SAVE_FOLDER,
@@ -15,6 +16,7 @@ from src.config import (
 from src.dictionaries import UI_PLACEHOLDER_TITLES
 from src.utils.file_utils import prepare_image_folder
 from src.utils.image_utils import prepare_images_for_upload
+from src.utils.lock_utils import InterProcessFileLock
 from src.browser.manager import BrowserManager
 from src.scraper.parser import ShafaParser
 from src.scraper.profile_scanner import ProfileScanner
@@ -467,8 +469,14 @@ class ShafaApp(ctk.CTk):
 
     def _run_sold_audit_thread(self, choice: str, hidden_mode: bool):
         browser = None
+        worker_lock = InterProcessFileLock(CHROME_WORKER_LOCK_PATH)
         prevent_sleep()
         try:
+            if not worker_lock.acquire(blocking=False):
+                msg = "⚠️ Профиль Chrome занят фоновой задачей (Telegram-ботом). Подождите завершения."
+                logger.warning(msg)
+                self.after(0, lambda m=msg: self.audit_status_label.configure(text=m))
+                return
             self._cleanup_closed_browser()
             browser = BrowserManager(use_secondary_monitor=False, hidden_mode=hidden_mode)
             if not browser.is_authorized():
@@ -508,6 +516,7 @@ class ShafaApp(ctk.CTk):
         finally:
             if browser:
                 browser.close()
+            worker_lock.release()
             allow_sleep()
             self.is_running = False
             self.after(0, lambda: self.audit_start_button.configure(state="normal"))
@@ -684,8 +693,14 @@ class ShafaApp(ctk.CTk):
 
     def _run_profile_scan_thread(self, raw_input: str):
         browser = None
+        worker_lock = InterProcessFileLock(CHROME_WORKER_LOCK_PATH)
         prevent_sleep()
         try:
+            if not worker_lock.acquire(blocking=False):
+                msg = "⚠️ Профиль Chrome занят фоновой задачей (Telegram-ботом). Подождите завершения."
+                logger.warning(msg)
+                self.after(0, lambda m=msg: self.sync_status_label.configure(text=m))
+                return
             username = ProfileScanner.extract_username(raw_input)
             logger.info(f"Запуск сканирования профиля '{username}'...")
 
@@ -717,6 +732,7 @@ class ShafaApp(ctk.CTk):
         finally:
             if browser:
                 browser.close()
+            worker_lock.release()
             allow_sleep()
             self.is_running = False
             self.after(0, lambda: self.sync_scan_button.configure(state="normal"))
@@ -740,7 +756,13 @@ class ShafaApp(ctk.CTk):
 
     def _run_reconciliation_thread(self, username: str):
         browser = None
+        worker_lock = InterProcessFileLock(CHROME_WORKER_LOCK_PATH)
         try:
+            if not worker_lock.acquire(blocking=False):
+                msg = "⚠️ Профиль Chrome занят фоновой задачей (Telegram-ботом). Подождите завершения."
+                logger.warning(msg)
+                self.after(0, lambda m=msg: self.sync_status_label.configure(text=m))
+                return
             self._cleanup_closed_browser()
             browser = BrowserManager(use_secondary_monitor=False, hidden_mode=True)
             if not browser.is_authorized():
@@ -763,6 +785,7 @@ class ShafaApp(ctk.CTk):
         finally:
             if browser:
                 browser.close()
+            worker_lock.release()
             self.is_running = False
             self.after(0, lambda: self.reconcile_button.configure(state="normal"))
 
@@ -812,12 +835,18 @@ class ShafaApp(ctk.CTk):
 
     def _run_migration_thread(self, username, batch_limit, autopublish_flag, use_secondary_flag, hidden_flag):
         logger.info(f"=== ЗАПУСК МИГРАЦИИ ПРОФИЛЯ '{username}' ===")
+        worker_lock = InterProcessFileLock(CHROME_WORKER_LOCK_PATH)
         prevent_sleep()
         prepare_image_folder(SAVE_FOLDER)
 
         browser = None
         parser = None
         try:
+            if not worker_lock.acquire(blocking=False):
+                msg = "⚠️ Профиль Chrome занят фоновой задачей (Telegram-ботом). Подождите завершения."
+                logger.warning(msg)
+                self.after(0, lambda m=msg: self.sync_status_label.configure(text=m))
+                return
             self._cleanup_closed_browser()
             browser = BrowserManager(use_secondary_monitor=use_secondary_flag, hidden_mode=hidden_flag)
             self.active_browser = browser
@@ -888,6 +917,7 @@ class ShafaApp(ctk.CTk):
         finally:
             if parser:
                 parser.close()
+            worker_lock.release()
             # Браузер намеренно оставляем открытым для проверки и дебага
             allow_sleep()
             self.is_running = False
@@ -1197,7 +1227,11 @@ class ShafaApp(ctk.CTk):
 
         browser = None
         parser = None
+        worker_lock = InterProcessFileLock(CHROME_WORKER_LOCK_PATH)
         try:
+            if not worker_lock.acquire(blocking=False):
+                logger.warning("⚠️ Профиль Chrome занят фоновой задачей (Telegram-ботом). Подождите завершения.")
+                return
             self._cleanup_closed_browser()
             browser = BrowserManager(use_secondary_monitor=use_secondary_flag, hidden_mode=hidden_flag)
             self.active_browser = browser
@@ -1246,6 +1280,7 @@ class ShafaApp(ctk.CTk):
         finally:
             if parser:
                 parser.close()
+            worker_lock.release()
             allow_sleep()
             self.is_running = False
             self.after(0, lambda: self.start_button.configure(state="normal"))
