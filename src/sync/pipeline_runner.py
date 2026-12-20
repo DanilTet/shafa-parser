@@ -1004,6 +1004,7 @@ class PipelineRunner:
         on_batch_pause_fn=None,
         on_item_start_fn=None,
         on_progress_fn=None,
+        on_item_published_fn=None,
         category_key: str = None,
         selected_item_ids: list[str] = None,
         skip_scan: bool = False,
@@ -1164,6 +1165,7 @@ class PipelineRunner:
             on_item_failed_fn=handle_failed,
             on_progress_fn=on_progress_fn,
             on_item_skipped_fn=handle_skipped,
+            on_item_published_fn=on_item_published_fn,
         )
         summary["skipped"] = pre_skipped_count + summary.get("skipped", 0)
 

@@ -110,6 +110,7 @@ class ShafaApp(ctk.CTk):
 
     def setup_logging(self):
         handler = TextboxHandler(self.log_textbox)
+        handler.setLevel(logging.INFO)
         formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
         handler.setFormatter(formatter)
         logger.addHandler(handler)
@@ -353,6 +354,79 @@ class ShafaApp(ctk.CTk):
 
         self.sync_status_label = ctk.CTkLabel(self.sync_progress_frame, text="Готов к работе. Выберите профиль и нажмите 'Сканировать'.")
         self.sync_status_label.pack(side="left", padx=10, pady=4)
+
+        # 5. Панель живой телеметрии (Live Telemetry Dashboard)
+        tab.grid_rowconfigure(5, weight=1)
+        self.sync_telemetry_frame = ctk.CTkFrame(tab, fg_color="transparent")
+        self.sync_telemetry_frame.grid(row=5, column=0, padx=5, pady=(6, 4), sticky="nsew")
+        self.sync_telemetry_frame.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        def _make_kpi_card(parent, col, title, default_val, default_sub, accent_color):
+            card = ctk.CTkFrame(
+                parent,
+                fg_color="#1b1f26",
+                border_width=1,
+                border_color="#2e3542",
+                corner_radius=10,
+            )
+            card.grid(row=0, column=col, padx=5, pady=4, sticky="nsew")
+            lbl_title = ctk.CTkLabel(
+                card, text=title, font=("Arial", 11), text_color="#8b95a5"
+            )
+            lbl_title.pack(anchor="w", padx=12, pady=(8, 0))
+            lbl_val = ctk.CTkLabel(
+                card, text=default_val, font=("Arial", 20, "bold"), text_color=accent_color
+            )
+            lbl_val.pack(anchor="w", padx=12, pady=(2, 0))
+            lbl_sub = ctk.CTkLabel(
+                card, text=default_sub, font=("Arial", 11), text_color="#7f8c9b"
+            )
+            lbl_sub.pack(anchor="w", padx=12, pady=(2, 8))
+            return lbl_val, lbl_sub
+
+        from src.config import PUBLISHER_MODE
+        engine_label = "GraphQL API" if PUBLISHER_MODE == "api" else "Selenium"
+
+        self.kpi_speed_val, self.kpi_speed_sub = _make_kpi_card(
+            self.sync_telemetry_frame, 0, "⚡ СР. СКОРОСТЬ", "—", "Последний: — · Рекорд: —", "#2ecc71"
+        )
+        self.kpi_batch_val, self.kpi_batch_sub = _make_kpi_card(
+            self.sync_telemetry_frame, 1, "📦 ПАЧКА", "0 / 0", "OK: 0 · Ошибок: 0", "#3498db"
+        )
+        self.kpi_eta_val, self.kpi_eta_sub = _make_kpi_card(
+            self.sync_telemetry_frame, 2, "⏱️ ОСТАЛОСЬ (ETA)", "—", "Прошло: 00:00", "#f39c12"
+        )
+        self.kpi_value_val, self.kpi_value_sub = _make_kpi_card(
+            self.sync_telemetry_frame, 3, "💰 СУММА СЕССИИ", "0 грн", f"Движок: {engine_label}", "#a29bfe"
+        )
+
+        # Нижняя лента: текущий/последний товар и история скорости
+        self.sync_timeline_frame = ctk.CTkFrame(
+            self.sync_telemetry_frame,
+            fg_color="#1b1f26",
+            border_width=1,
+            border_color="#2e3542",
+            corner_radius=10,
+        )
+        self.sync_timeline_frame.grid(row=1, column=0, columnspan=4, padx=5, pady=(6, 4), sticky="ew")
+
+        self.telemetry_current_label = ctk.CTkLabel(
+            self.sync_timeline_frame,
+            text=f"Режим: {engine_label} (3 потока + Prefetch) · Ожидание запуска",
+            font=("Arial", 12),
+            text_color="#d2dae2",
+            anchor="w",
+        )
+        self.telemetry_current_label.pack(fill="x", padx=12, pady=(8, 2))
+
+        self.telemetry_history_label = ctk.CTkLabel(
+            self.sync_timeline_frame,
+            text="Лента скорости: появится после первого опубликованного товара",
+            font=("Consolas", 11),
+            text_color="#7f8c9b",
+            anchor="w",
+        )
+        self.telemetry_history_label.pack(fill="x", padx=12, pady=(0, 8))
 
     # =========================================================================
     # ВКЛАДКА 3: АУДИТ ПРОДАННЫХ ТОВАРОВ
@@ -954,26 +1028,107 @@ class ShafaApp(ctk.CTk):
                 cropped_folder=CROPPED_FOLDER,
             )
 
+            session_start_ts = time.perf_counter()
+            recent_times: list[float] = []
+            best_time_ref = [None]
+            session_price_ref = [0]
+            engine_name = "GraphQL API" if (autopublish_flag and PUBLISHER_MODE == "api") else "Selenium"
+
+            def _fmt_duration(seconds: float) -> str:
+                secs = max(0, int(round(seconds)))
+                mins, rem = divmod(secs, 60)
+                hrs, mins = divmod(mins, 60)
+                if hrs > 0:
+                    return f"{hrs:02d}:{mins:02d}:{rem:02d}"
+                return f"{mins:02d}:{rem:02d}"
+
+            def _reset_telemetry_ui():
+                self.kpi_speed_val.configure(text="—")
+                self.kpi_speed_sub.configure(text="Последний: — · Рекорд: —")
+                self.kpi_batch_val.configure(text="0 / 0")
+                self.kpi_batch_sub.configure(text="OK: 0 · Ошибок: 0")
+                self.kpi_eta_val.configure(text="—")
+                self.kpi_eta_sub.configure(text="Прошло: 00:00")
+                self.kpi_value_val.configure(text="0 грн")
+                self.kpi_value_sub.configure(text=f"Движок: {engine_name}")
+                self.telemetry_current_label.configure(text=f"Запуск переноса ({engine_name})...")
+                self.telemetry_history_label.configure(text="Лента скорости: ожидание первого товара...")
+
+            self.after(0, _reset_telemetry_ui)
+
             def on_item_start(item, index_num, total_count):
                 raw_title = item.get("title")
                 if raw_title:
-                    short_title = str(raw_title)[:50]
+                    short_title = str(raw_title)[:65]
                 else:
                     short_title = str(item.get("item_id", ""))
                 self.after(
                     0,
-                    lambda idx=index_num, tot=total_count, t=short_title: self.sync_status_label.configure(
-                        text=f"⏳ Выставление ({idx}/{tot}): {t}..."
+                    lambda idx=index_num, tot=total_count, t=short_title: (
+                        self.sync_status_label.configure(text=f"⏳ Выставление ({idx}/{tot}): {t}..."),
+                        self.telemetry_current_label.configure(text=f"▶ Сейчас [{idx}/{tot}]: {t}"),
                     ),
                 )
 
+            def on_item_published(record: dict):
+                t_spent = float(record.get("time_spent") or 0.0)
+                if t_spent > 0:
+                    recent_times.append(t_spent)
+                    if best_time_ref[0] is None or t_spent < best_time_ref[0]:
+                        best_time_ref[0] = t_spent
+
+                raw_price = re.sub(r"[^\d]", "", str(record.get("price") or ""))
+                item_price = int(raw_price) if raw_price else 0
+                session_price_ref[0] += item_price
+
+                last_title = str(record.get("title") or "")[:60]
+                last_id = record.get("my_item_id") or ""
+                history_slice = recent_times[-6:]
+                history_str = " → ".join(f"{t:.1f}s" for t in history_slice)
+                best_str = f"{best_time_ref[0]:.1f}s" if best_time_ref[0] is not None else "—"
+                elapsed = max(0.1, time.perf_counter() - session_start_ts)
+                rate_per_hour = int(round(len(recent_times) / elapsed * 3600))
+                total_price_fmt = f"{session_price_ref[0]:,}".replace(",", " ") + " грн"
+                price_note = f" ({item_price} грн)" if item_price > 0 else ""
+
+                def _apply_pub():
+                    self.kpi_speed_sub.configure(text=f"Последний: {t_spent:.1f} с · Рекорд: {best_str}")
+                    self.kpi_value_val.configure(text=total_price_fmt)
+                    self.telemetry_current_label.configure(
+                        text=f"✓ Опубликован #{last_id}: {last_title}{price_note}"
+                    )
+                    self.telemetry_history_label.configure(
+                        text=f"История: {history_str}   |   Темп: ~{rate_per_hour} шт/час"
+                    )
+
+                self.after(0, _apply_pub)
+
             def on_progress(processed, total, success, failed, avg_time):
-                if total > 0:
-                    progress_val = processed / total
+                progress_val = (processed / total) if total > 0 else 0.0
+                pct = int(round(progress_val * 100))
+                elapsed = max(0.0, time.perf_counter() - session_start_ts)
+                remaining = max(0, total - processed)
+                if processed > 0 and remaining > 0:
+                    sec_per_item = elapsed / processed
+                    eta_text = f"~{_fmt_duration(sec_per_item * remaining)}"
+                elif remaining == 0 and total > 0:
+                    eta_text = "Готово"
                 else:
-                    progress_val = 0.0
-                self.after(0, lambda u=username: self.update_profile_stats_display(u))
-                self.after(0, lambda val=progress_val: self.sync_progress_bar.set(val))
+                    eta_text = "—"
+
+                speed_text = f"{avg_time:.2f} с" if avg_time > 0 else "—"
+                elapsed_text = f"Прошло: {_fmt_duration(elapsed)}"
+
+                def _apply_prog():
+                    self.update_profile_stats_display(username)
+                    self.sync_progress_bar.set(progress_val)
+                    self.kpi_speed_val.configure(text=speed_text)
+                    self.kpi_batch_val.configure(text=f"{processed} / {total} ({pct}%)")
+                    self.kpi_batch_sub.configure(text=f"OK: {success} · Ошибок: {failed}")
+                    self.kpi_eta_val.configure(text=eta_text)
+                    self.kpi_eta_sub.configure(text=elapsed_text)
+
+                self.after(0, _apply_prog)
 
             summary = runner.run_profile_migration(
                 username=username,
@@ -987,6 +1142,7 @@ class ShafaApp(ctk.CTk):
                 on_batch_pause_fn=self.request_batch_pause_dialog,
                 on_item_start_fn=on_item_start,
                 on_progress_fn=on_progress,
+                on_item_published_fn=on_item_published,
                 category_key=category_key,
             )
 
