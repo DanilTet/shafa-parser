@@ -439,7 +439,7 @@ class PipelineRunner:
 
         delay = random.uniform(low, high)
         if delay > 0:
-            logger.info(f"⏳ Антибан-пауза перед следующим товаром: {delay:.1f} сек...")
+            logger.info(f"Пауза {delay:.1f} сек")
             time.sleep(delay)
 
     def _ensure_initial_authorization(
@@ -609,9 +609,10 @@ class PipelineRunner:
                 on_item_start_fn(item, processed + 1, total_items_count)
 
             if item_id:
-                logger.info(f"\n--- ПЕРЕНОС ТОВАРА #{item_id}: {url} ---")
+                short_title = f" — {title[:60]}" if title else ""
+                logger.info(f"[{processed + 1}/{total_items_count}] #{item_id}{short_title}")
             else:
-                logger.info(f"\n--- ОБРАБОТКА ТОВАРА: {url} ---")
+                logger.info(f"[{processed + 1}/{total_items_count}] {url}")
 
             attempt = 0
             max_attempts = 2
@@ -629,7 +630,7 @@ class PipelineRunner:
                         prefetched_state = None
                         product_data, processed_images = prefetched_future.result()
                         used_prefetch = True
-                        logger.info(f"⚡ [Prefetch] Использованы предзагруженные данные и фото для: {url}")
+                        logger.debug(f"[Prefetch] Использованы предзагруженные данные для: {url}")
                     else:
                         if prefetched_state is not None and prefetched_state[0] == url:
                             prefetched_state = None
@@ -948,7 +949,10 @@ class PipelineRunner:
                 my_item_url=new_url,
                 state_path=self.state_path,
             )
-            logger.info(f"✅ Товар {item['url']} успешно обработан за {time_spent} сек.")
+            if new_url:
+                logger.info(f"OK ({time_spent}s) {new_url}")
+            else:
+                logger.info(f"OK ({time_spent}s) {item['url']}")
 
         def handle_failed(item: dict, error: str, time_spent: float):
             update_item_status(
@@ -1115,8 +1119,9 @@ class PipelineRunner:
                 my_image_hashes=computed_my_hashes,
             )
             if my_item_id:
-                logger.info(f"🔗 Связка зафиксирована: донор #{donor_item_id} → мой товар #{my_item_id} ({new_url})")
-            logger.info(f"✅ Товар #{donor_item_id} успешно перенесен за {time_spent} сек.!")
+                logger.info(f"OK #{donor_item_id} -> #{my_item_id} ({time_spent}s) {new_url}")
+            else:
+                logger.info(f"OK #{donor_item_id} ({time_spent}s)")
 
         def handle_failed(item: dict, error: str, time_spent: float):
             donor_item_id = item["item_id"]

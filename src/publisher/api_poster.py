@@ -396,7 +396,7 @@ class ShafaApiPoster:
         if workers == 1 or total == 1:
             photo_ids: list[str] = []
             for idx, path in enumerate(selected_paths, start=1):
-                logger.info(f"[API] Загрузка фото {idx}/{total}...")
+                logger.debug(f"[API] Загрузка фото {idx}/{total}...")
                 res = self.client.upload_photo(path)
                 id_str = res.get("idStr")
                 if id_str:
@@ -405,7 +405,7 @@ class ShafaApiPoster:
                 raise ShafaApiError("Ни одно фото не было загружено через GraphQL API.")
             return photo_ids
 
-        logger.info(f"[API] Параллельная загрузка {total} фото в {workers} потока...")
+        logger.debug(f"[API] Параллельная загрузка {total} фото в {workers} потока...")
         ordered_ids: list[str | None] = [None] * total
 
         def _upload_one(pos: int, file_path: str) -> tuple[int, str | None]:
@@ -425,7 +425,7 @@ class ShafaApiPoster:
         photo_ids = [pid for pid in ordered_ids if pid]
         if not photo_ids:
             raise ShafaApiError("Ни одно фото не было загружено через GraphQL API.")
-        logger.info(f"[API] Загружено фото: {len(photo_ids)}/{total} (порядок сохранён).")
+        logger.debug(f"[API] Загружено фото: {len(photo_ids)}/{total} (порядок сохранён).")
         return photo_ids
 
     def publish(
@@ -443,7 +443,7 @@ class ShafaApiPoster:
             logger.info("[API] auto_publish=False — требуется браузерный режим для ручной проверки.")
             return None
 
-        logger.info(f"⚡ [API] Начинаю публикацию через GraphQL API: '{product.title}'")
+        logger.debug(f"[API] Публикация: '{product.title}'")
 
         catalog_slug = self._resolve_catalog_slug(product)
         condition_enum = self._resolve_condition_enum(product)
@@ -490,10 +490,10 @@ class ShafaApiPoster:
         if price_int is not None:
             variables["price"] = price_int
 
-        logger.info(
-            f"[API] Отправка CreateProduct (catalog={catalog_slug}, condition={condition_enum}, "
+        logger.debug(
+            f"[API] CreateProduct (catalog={catalog_slug}, condition={condition_enum}, "
             f"brand={brand_id or user_brand_id}, size={primary_size_id}, colors={colors}, "
-            f"photos={len(photos_str)}, price={price_int})..."
+            f"photos={len(photos_str)}, price={price_int})"
         )
         created = self.client.create_product(variables)
         created_id = created.get("id")
@@ -501,7 +501,7 @@ class ShafaApiPoster:
             raise ShafaGraphQLError("CreateProduct не вернул createdProduct.id")
 
         new_url = self.client.resolve_canonical_product_url(created_id)
-        logger.info(f"⚡ [API] Товар успешно опубликован! ID={created_id}, URL={new_url}")
+        logger.debug(f"[API] Опубликовано ID={created_id}, URL={new_url}")
 
         if deactivate_original and product.original_url:
             try:

@@ -11,7 +11,7 @@ def prepare_images_for_upload(input_paths: list, output_folder: str) -> list:
     Использует уникальные подпапки для каждого товара, предотвращая ошибку блокировки
     файлов Windows ([WinError 32]), когда предыдущие открытые вкладки Chrome удерживают фото.
     """
-    logger.info("Подготовка фотографий для обхода антифрод-системы...")
+    logger.debug("Подготовка фотографий для обхода антифрод-системы...")
     
     os.makedirs(output_folder, exist_ok=True)
 
@@ -66,5 +66,5 @@ def prepare_images_for_upload(input_paths: list, output_folder: str) -> list:
         except Exception as e:
             logger.error(f"Не удалось обработать фото {path}: {e}")
             
-    logger.info(f"Успешно обработано фотографий: {len(processed_paths)}")
+    logger.debug(f"Успешно обработано фотографий: {len(processed_paths)}")
     return processed_paths

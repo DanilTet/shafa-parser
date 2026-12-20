@@ -213,7 +213,7 @@ class ShafaPoster:
             viewer = api_poster.client.check_auth()
             if viewer is not None:
                 account = viewer.get("username") or viewer.get("id")
-                logger.info(f"⚡ [API] Авторизация подтверждена без запуска браузера (аккаунт: {account})!")
+                logger.info(f"[API] Авторизация OK ({account})")
                 return True
         except Exception as e:
             logger.debug(f"[API] Проверка авторизации по cookies не прошла: {e}")

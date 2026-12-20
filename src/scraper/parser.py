@@ -176,7 +176,7 @@ class ShafaParser:
             self._owns_downloader = True
 
     def parse_item(self, url: str, fallback_driver=None) -> Product:
-        logger.info(f"Сбор данных товара: {url}")
+        logger.debug(f"Сбор данных товара: {url}")
         try:
             return self._parse_via_http(url)
         except DonorItemUnavailableError:
@@ -454,7 +454,7 @@ class ShafaParser:
             item_id=item_id,
         )
 
-        logger.info(f"Товар '{title}' успешно собран (фото: {len(downloaded_images)}).")
+        logger.debug(f"Товар '{title}' собран (фото: {len(downloaded_images)}).")
         return Product(
             title=title,
             price=price,
