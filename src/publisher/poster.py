@@ -6,6 +6,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.common.keys import Keys
 
+import src.config as app_config
 from src.models import Product
 from src.config import (
     CONFIRM_FINAL_URL_TIMEOUT,
@@ -149,11 +150,20 @@ class ShafaPoster:
         hidden_mode: bool = False,
         browser_manager: BrowserManager = None,
         headless: bool = False,
+        publisher_mode: str | None = None,
+        api_poster=None,
     ):
         self.headless = bool(headless)
         self.hidden_mode = hidden_mode
         self.use_secondary_monitor = use_secondary_monitor
         self._owns_browser = False
+        self.publisher_mode = (
+            publisher_mode
+            if publisher_mode is not None
+            else getattr(app_config, "PUBLISHER_MODE", "api")
+        ).strip().lower()
+        self._api_poster = api_poster
+        self._api_cookies_synced = False
 
         if browser_manager is not None:
             self.browser = browser_manager
@@ -188,7 +198,73 @@ class ShafaPoster:
             return browser.is_authorized()
         return False
 
+    def _get_api_poster(self):
+        if self._api_poster is None:
+            from src.publisher.api_poster import ShafaApiPoster
+            self._api_poster = ShafaApiPoster()
+        return self._api_poster
+
+    def _sync_api_cookies_if_needed(self, force: bool = False):
+        api_poster = self._get_api_poster()
+        if self.driver is not None and (force or not self._api_cookies_synced):
+            try:
+                count = api_poster.sync_cookies_from_driver(self.driver, save_to_file=True)
+                if count > 0:
+                    self._api_cookies_synced = True
+            except Exception as e:
+                logger.warning(f"[API] Не удалось синхронизировать cookies из Chrome: {e}")
+
+    def _publish_via_api(self, product: Product, image_paths: list, deactivate_original: bool = False):
+        from src.api.shafa_graphql import ShafaAuthError, ShafaRateLimitError
+
+        api_poster = self._get_api_poster()
+        self._sync_api_cookies_if_needed(force=False)
+
+        try:
+            return api_poster.publish(
+                product=product,
+                image_paths=image_paths,
+                deactivate_original=deactivate_original,
+                auto_publish=True,
+            )
+        except ShafaAuthError:
+            # Пробуем один раз обновить cookies из активного браузера
+            if self.driver is not None:
+                logger.info("[API] Получена ошибка авторизации — обновляю cookies из Chrome и повторяю...")
+                self._sync_api_cookies_if_needed(force=True)
+                return api_poster.publish(
+                    product=product,
+                    image_paths=image_paths,
+                    deactivate_original=deactivate_original,
+                    auto_publish=True,
+                )
+            raise
+        except ShafaRateLimitError:
+            raise
+
     def publish(self, product: Product, image_paths: list, deactivate_original: bool = False, auto_publish: bool = False):
+        if auto_publish and getattr(self, "publisher_mode", "selenium") == "api":
+            from src.api.shafa_graphql import ShafaAuthError, ShafaRateLimitError
+
+            try:
+                api_url = self._publish_via_api(
+                    product=product,
+                    image_paths=image_paths,
+                    deactivate_original=deactivate_original,
+                )
+                if api_url:
+                    return api_url
+            except (ShafaAuthError, ShafaRateLimitError):
+                raise
+            except Exception as api_err:
+                fallback_enabled = getattr(app_config, "API_FALLBACK_TO_SELENIUM", True)
+                if not fallback_enabled:
+                    raise
+                logger.warning(
+                    f"⚠️ [API] Не удалось опубликовать через GraphQL API ({api_err}). "
+                    "Переключаюсь на Selenium fallback..."
+                )
+
         browser = getattr(self, "browser", None)
         if browser is not None:
             browser._initial_tab_consumed = getattr(self, "_initial_tab_consumed", False)
@@ -1476,6 +1552,16 @@ class ShafaPoster:
         if not original_url:
             logger.warning("Нет ссылки на оригинальный товар. Пропуск деактивации.")
             return
+
+        if getattr(self, "publisher_mode", "selenium") == "api":
+            try:
+                api_poster = self._get_api_poster()
+                self._sync_api_cookies_if_needed(force=False)
+                if api_poster.deactivate_by_url(original_url):
+                    logger.info("✅ [API] Оригинальное объявление успешно деактивировано через GraphQL API!")
+                    return
+            except Exception as e:
+                logger.warning(f"[API] Не удалось деактивировать через API ({e}), откатываюсь на Selenium...")
 
         browser = getattr(self, "browser", None)
         current_tab = self.driver.current_window_handle

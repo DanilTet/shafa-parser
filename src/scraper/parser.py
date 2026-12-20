@@ -52,6 +52,49 @@ UNAVAILABLE_PAGE_TITLE_MARKERS = (
 )
 
 
+def _safe_int(value) -> int | None:
+    """Безопасно приводит значение к int; для нечисловых значений и bool возвращает None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            return int(cleaned)
+        except ValueError:
+            return None
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def _extract_id_from_obj_or_ref(obj: dict | None, ref: str | None) -> int | None:
+    """Извлекает целочисленный id из словаря Apollo или из строки ссылки вида 'Type:123'."""
+    if isinstance(obj, dict):
+        parsed = _safe_int(obj.get("id"))
+        if parsed is not None:
+            return parsed
+    if isinstance(ref, str) and ":" in ref:
+        _, suffix = ref.split(":", 1)
+        return _safe_int(suffix)
+    return None
+
+
+def _extract_slug_from_url(url_val) -> str | None:
+    """Извлекает последний сегмент пути (slug) из URL-строки."""
+    if not isinstance(url_val, str):
+        return None
+    cleaned = url_val.split("?", 1)[0].split("#", 1)[0].strip().rstrip("/")
+    if not cleaned:
+        return None
+    last_part = cleaned.rsplit("/", 1)[-1].strip()
+    return last_part or None
+
+
 def _check_apollo_product_available(prod: dict, url: str):
     """Проверяет по данным ProductDetails из Apollo, что товар донора ещё активен и не продан/удален."""
     if not isinstance(prod, dict):
@@ -198,13 +241,13 @@ class ShafaParser:
 
         # 1. Бренд + сверка с явно указанным брендом в заголовке/описании
         raw_brand = ""
+        brand_id = None
         brand_field = prod.get("brand")
         if isinstance(brand_field, dict):
             brand_ref = brand_field.get("__ref")
-            if brand_ref and isinstance(apollo.get(brand_ref), dict):
-                raw_brand = apollo[brand_ref].get("name") or ""
-            elif brand_field.get("name"):
-                raw_brand = brand_field.get("name") or ""
+            brand_obj = apollo[brand_ref] if (brand_ref and isinstance(apollo.get(brand_ref), dict)) else brand_field
+            raw_brand = brand_obj.get("name") or ""
+            brand_id = _extract_id_from_obj_or_ref(brand_obj, brand_ref)
         elif isinstance(brand_field, str):
             raw_brand = brand_field
 
@@ -218,13 +261,15 @@ class ShafaParser:
 
         # 2. Состояние
         condition = ""
+        condition_enum = None
         cond_field = prod.get("condition")
         if isinstance(cond_field, dict):
             cond_ref = cond_field.get("__ref")
-            if cond_ref and isinstance(apollo.get(cond_ref), dict):
-                condition = apollo[cond_ref].get("name") or ""
-            elif cond_field.get("name"):
-                condition = cond_field.get("name") or ""
+            cond_obj = apollo[cond_ref] if (cond_ref and isinstance(apollo.get(cond_ref), dict)) else cond_field
+            condition = cond_obj.get("name") or ""
+            raw_cond_enum = cond_obj.get("enum")
+            if isinstance(raw_cond_enum, str) and raw_cond_enum.strip():
+                condition_enum = raw_cond_enum.strip()
 
         # 3. Фотографии
         photo_urls = []
@@ -251,11 +296,29 @@ class ShafaParser:
         # 4. Характеристики
         characteristics = {}
 
-        # Категория
+        # Категория и каталог (ID/slug для GraphQL API)
         categories_list = []
+        catalog_id = None
+        catalog_slug = None
+
+        catalog_obj = None
+        catalog_field = prod.get("catalog")
+        if isinstance(catalog_field, dict):
+            catalog_ref = catalog_field.get("__ref")
+            if catalog_ref and isinstance(apollo.get(catalog_ref), dict):
+                catalog_obj = apollo[catalog_ref]
+            else:
+                catalog_obj = catalog_field
+
+            catalog_id = _extract_id_from_obj_or_ref(catalog_obj, catalog_ref)
+            raw_catalog_slug = catalog_obj.get("slug")
+            if isinstance(raw_catalog_slug, str) and raw_catalog_slug.strip():
+                catalog_slug = raw_catalog_slug.strip()
+
+        cat_obj = None
+        last_crumb_obj = None
         cat_field = prod.get("category")
         if isinstance(cat_field, dict):
-            cat_obj = None
             cat_ref = cat_field.get("__ref")
             if cat_ref and isinstance(apollo.get(cat_ref), dict):
                 cat_obj = apollo[cat_ref]
@@ -277,33 +340,38 @@ class ShafaParser:
                     else:
                         crumb_obj = crumb
 
+                    last_crumb_obj = crumb_obj
                     b_name = crumb_obj.get("name")
                     if b_name and b_name not in categories_list:
                         categories_list.append(b_name)
 
-        if not categories_list:
-            catalog_field = prod.get("catalog")
-            if isinstance(catalog_field, dict):
-                catalog_obj = None
-                catalog_ref = catalog_field.get("__ref")
-                if catalog_ref and isinstance(apollo.get(catalog_ref), dict):
-                    catalog_obj = apollo[catalog_ref]
-                else:
-                    catalog_obj = catalog_field
+        if not catalog_slug and isinstance(cat_obj, dict):
+            raw_cat_slug = cat_obj.get("slug")
+            if isinstance(raw_cat_slug, str) and raw_cat_slug.strip():
+                catalog_slug = raw_cat_slug.strip()
 
-                cat_id = catalog_obj.get("id")
-                if cat_id:
-                    for root_prefix in (f"RootCatalog:{cat_id}", f"CatalogType:{cat_id}"):
-                        root_obj = apollo.get(root_prefix)
-                        if isinstance(root_obj, dict) and root_obj.get("name"):
-                            categories_list.append(root_obj["name"])
-                            break
+        if not catalog_slug and isinstance(last_crumb_obj, dict):
+            raw_crumb_slug = last_crumb_obj.get("slug")
+            if isinstance(raw_crumb_slug, str) and raw_crumb_slug.strip():
+                catalog_slug = raw_crumb_slug.strip()
+            else:
+                catalog_slug = _extract_slug_from_url(last_crumb_obj.get("url"))
+
+        if not categories_list and isinstance(catalog_obj, dict):
+            cat_id = catalog_obj.get("id")
+            if cat_id:
+                for root_prefix in (f"RootCatalog:{cat_id}", f"CatalogType:{cat_id}"):
+                    root_obj = apollo.get(root_prefix)
+                    if isinstance(root_obj, dict) and root_obj.get("name"):
+                        categories_list.append(root_obj["name"])
+                        break
 
         if categories_list:
             characteristics["категорії:"] = categories_list
 
         # Размеры
         sizes = []
+        size_ids = []
         raw_sizes = prod.get("sizes")
         if isinstance(raw_sizes, list):
             for size_entry in raw_sizes:
@@ -319,11 +387,15 @@ class ShafaParser:
                 s_name = size_obj.get("name")
                 if s_name:
                     sizes.append(s_name)
+                s_id = _extract_id_from_obj_or_ref(size_obj, s_ref)
+                if s_id is not None and s_id not in size_ids:
+                    size_ids.append(s_id)
         if sizes:
             characteristics["розмір:"] = sizes
 
         # Цвета
         colors = []
+        color_ids = []
         raw_colors = prod.get("colors")
         if isinstance(raw_colors, list):
             for color_entry in raw_colors:
@@ -339,10 +411,14 @@ class ShafaParser:
                 c_name = color_obj.get("name")
                 if c_name:
                     colors.append(c_name)
+                c_id = _extract_id_from_obj_or_ref(color_obj, c_ref)
+                if c_id is not None and c_id not in color_ids:
+                    color_ids.append(c_id)
         if colors:
             characteristics["колір:"] = colors
 
         # Дополнительные свойства (материал, фасон, крой, сезон и т.д.)
+        characteristic_choice_ids = []
         raw_chars = prod.get("characteristics")
         if isinstance(raw_chars, list):
             for char in raw_chars:
@@ -365,6 +441,9 @@ class ShafaParser:
                         val_name = choice_obj.get("title") or choice_obj.get("name")
                         if val_name:
                             c_vals.append(val_name)
+                        ch_id = _extract_id_from_obj_or_ref(choice_obj, ch_ref)
+                        if ch_id is not None and ch_id not in characteristic_choice_ids:
+                            characteristic_choice_ids.append(ch_id)
                 if c_title and c_vals:
                     characteristics[c_title] = c_vals
 
@@ -385,6 +464,14 @@ class ShafaParser:
             original_url=url,
             characteristics=characteristics,
             downloaded_images=downloaded_images,
+            product_id=item_id,
+            catalog_slug=catalog_slug,
+            catalog_id=catalog_id,
+            brand_id=brand_id,
+            condition_enum=condition_enum,
+            size_ids=size_ids,
+            color_ids=color_ids,
+            characteristic_choice_ids=characteristic_choice_ids,
         )
 
     def _parse_via_browser(self, url: str, driver) -> Product:

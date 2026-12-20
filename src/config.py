@@ -231,3 +231,17 @@ SELECTOR_FALLBACK_CHARS_XPATH = '//li[@class="KWwYZP"]'
 SELECTOR_FALLBACK_MAIN_PHOTO_CSS = "img[class='RugQy_']"
 SELECTOR_FALLBACK_GALLERY_CURRENT_CSS = "img.ril-image-current"
 SELECTOR_FALLBACK_GALLERY_NEXT_CSS = "button.ril-next-button"
+
+
+# =============================================================================
+# GRAPHQL API ПУБЛИКАЦИЯ
+# =============================================================================
+
+SHAFA_GRAPHQL_URL = "https://shafa.ua/api/v3/graphiql"
+SHAFA_APP_PLATFORM = "web"
+SHAFA_APP_VERSION = "v2026.12.18.2"
+API_COOKIES_PATH = os.path.join(DATA_DIR, "shafa_api_cookies.json")
+PUBLISHER_MODE = os.getenv("PUBLISHER_MODE", "api").strip().lower()  # "api" | "selenium"
+API_FALLBACK_TO_SELENIUM = os.getenv("API_FALLBACK_TO_SELENIUM", "true").strip().lower() not in ("0", "false", "no")
+API_REQUEST_TIMEOUT = 25
+API_UPLOAD_TIMEOUT = 45
