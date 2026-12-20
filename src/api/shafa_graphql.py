@@ -481,18 +481,21 @@ class ShafaGraphQLClient:
     # -------------------------------------------------------------------------
 
     def get_csrf_token(self) -> str | None:
-        """Возвращает значение cookie `csrftoken` из текущей сессии."""
-        fallback: str | None = None
-        for cookie in self.session.cookies:
-            if cookie.name == "csrftoken" and cookie.value:
-                domain = (cookie.domain or "").lower()
-                if "shafa.ua" in domain:
-                    return str(cookie.value)
-                fallback = str(cookie.value)
-        if fallback:
-            return fallback
-        val = self.session.cookies.get("csrftoken")
-        return str(val) if val else None
+        """Возвращает значение cookie `shafa_csrftoken` (или `csrftoken`) из текущей сессии."""
+        for target_name in ("shafa_csrftoken", "csrftoken"):
+            fallback: str | None = None
+            for cookie in self.session.cookies:
+                if cookie.name == target_name and cookie.value:
+                    domain = (cookie.domain or "").lower()
+                    if "shafa.ua" in domain:
+                        return str(cookie.value)
+                    fallback = str(cookie.value)
+            if fallback:
+                return fallback
+            val = self.session.cookies.get(target_name)
+            if val:
+                return str(val)
+        return None
 
     def _set_cookie_dict(self, item: dict[str, Any]) -> bool:
         """Добавляет один cookie-словарь в `self.session.cookies`."""
