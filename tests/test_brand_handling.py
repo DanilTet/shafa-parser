@@ -11,6 +11,8 @@ import json
 import logging
 import pytest
 from unittest.mock import MagicMock, patch
+from selenium.common.exceptions import TimeoutException
+from selenium.webdriver.common.keys import Keys
 
 from src.browser.dom_helpers import extract_combobox_dropdown_options
 from src.models import Product
@@ -442,3 +444,175 @@ def test_parser_fallback_dom_brand_ignores_header_catalog_link_and_empty_cards()
 
     mock_driver.find_elements.return_value = [nav_catalog_el, product_brand_el]
     assert parser._extract_fallback_dom_brand(mock_driver) == "Design by KappAhl"
+
+
+# =============================================================================
+# 5. Ретраи открытия меню (кейс H&M), асинхронная подгрузка опций и JS-ускорение
+# =============================================================================
+
+def test_poster_fill_brand_retries_on_menu_timeout_for_hm_with_send_keys_and_arrow_down(caplog):
+    """
+    Реальный кейс 2026-12-20 18:38:43 ('H&M'):
+    На 1-й попытке после safe_react_input выпадающее меню не открывается (TimeoutException).
+    На 2-й попытке выполняется перефокусировка + send_keys('H&M') + Keys.ARROW_DOWN,
+    меню открывается и выбирается 'H&M', при этом причина 1-й неудачи попадает в лог.
+    """
+    poster = _make_poster_with_mocks()
+    brand_input = MagicMock()
+    hm_dropdown, hm_opts = _make_dropdown_mock(["H&M", "H&M Studio"])
+
+    # 1-й вызов -> brand_input, 2-й -> TimeoutException (1-я попытка), 3-й -> hm_dropdown (2-я попытка)
+    poster.wait.until.side_effect = [
+        brand_input,
+        TimeoutException("Menu did not open"),
+        hm_dropdown,
+    ]
+
+    product = Product(
+        title="Жіноча сорочка h&m біла xl",
+        price="350",
+        description="Опис",
+        condition="Ідеальний",
+        brand="H&M",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ShafaParser"), \
+         patch("src.publisher.poster.time.sleep"), \
+         patch("src.browser.dom_helpers.time.sleep"):
+        result = poster._fill_brand(product)
+
+    assert result is True
+    hm_opts[0].click.assert_called_once()
+    hm_opts[1].click.assert_not_called()
+
+    # Проверяем, что при повторной попытке были отправлены 'H&M' и Keys.ARROW_DOWN
+    sent_args = []
+    for call_item in brand_input.send_keys.call_args_list:
+        for arg in call_item[0]:
+            sent_args.append(arg)
+    assert "H&M" in sent_args
+    assert Keys.ARROW_DOWN in sent_args
+
+    # Проверяем, что причина первой неудачи (TimeoutException) попала в лог
+    timeout_logged = False
+    for rec in caplog.records:
+        if "TimeoutException" in rec.message and "H&M" in rec.message:
+            timeout_logged = True
+            break
+    assert timeout_logged is True
+
+
+def test_poster_fill_brand_polls_async_loading_dropdown_until_options_arrive():
+    """
+    Если меню открылось, но сначала пустое, затем показывает 'Завантаження...',
+    и только на 3-м опросе появляются реальные опции, метод дожидается подгрузки и выбирает бренд.
+    """
+    poster = _make_poster_with_mocks()
+    brand_input = MagicMock()
+
+    loading_opt = _make_option_mock("Завантаження...")
+    hm_opt = _make_option_mock("H&M")
+    other_opt = _make_option_mock("H&M Divided")
+
+    async_dropdown = MagicMock()
+    async_dropdown.find_elements.side_effect = [
+        [],
+        [loading_opt],
+        [hm_opt, other_opt],
+    ]
+
+    poster.wait.until.side_effect = [brand_input, async_dropdown]
+
+    product = Product(
+        title="Сорочка H&M",
+        price="350",
+        description="Опис",
+        condition="Ідеальний",
+        brand="H&M",
+    )
+
+    with patch("src.publisher.poster.time.sleep"), \
+         patch("src.browser.dom_helpers.time.sleep"):
+        result = poster._fill_brand(product)
+
+    assert result is True
+    loading_opt.click.assert_not_called()
+    hm_opt.click.assert_called_once()
+    other_opt.click.assert_not_called()
+    assert async_dropdown.find_elements.call_count == 3
+
+
+def test_poster_try_select_brand_logs_option_count_and_first_five_on_mismatch(caplog):
+    """При несовпадении бренда в лог пишутся количество прочитанных опций и первые 5 текстов."""
+    poster = _make_poster_with_mocks()
+    brand_input = MagicMock()
+    dropdown, _ = _make_dropdown_mock(["Zara", "Mango", "Next", "George", "Bershka", "Stradivarius"])
+    poster.wait.until.return_value = dropdown
+
+    with caplog.at_level(logging.WARNING, logger="ShafaParser"), \
+         patch("src.publisher.poster.time.sleep"), \
+         patch("src.browser.dom_helpers.time.sleep"):
+        matched, chosen_text, score = poster._try_select_brand_from_dropdown(
+            brand_input,
+            query_text="H&M",
+            target_brand="H&M",
+            type_pause=0.0,
+        )
+
+    assert matched is False
+    assert chosen_text == ""
+    assert score == 0.0
+
+    diagnostic_logged = False
+    for rec in caplog.records:
+        if "прочитано опций: 6" in rec.message and "Zara" in rec.message and "Bershka" in rec.message:
+            if "Stradivarius" not in rec.message:
+                diagnostic_logged = True
+                break
+    assert diagnostic_logged is True
+
+
+def test_poster_prefers_scoped_brand_container_dropdown_over_global_selector():
+    """Меню внутри контейнера поля «Бренд» выбирается приоритетно без обращения к глобальному селектору."""
+    poster = _make_poster_with_mocks()
+    brand_input = MagicMock()
+
+    scoped_dropdown, scoped_opts = _make_dropdown_mock(["H&M"])
+    scoped_dropdown.is_displayed.return_value = True
+    brand_input.find_elements.return_value = [scoped_dropdown]
+
+    with patch("src.publisher.poster.time.sleep"), \
+         patch("src.browser.dom_helpers.time.sleep"):
+        matched, chosen_text, score = poster._try_select_brand_from_dropdown(
+            brand_input,
+            query_text="H&M",
+            target_brand="H&M",
+            type_pause=0.0,
+        )
+
+    assert matched is True
+    assert chosen_text == "H&M"
+    assert score == 100.0
+    scoped_opts[0].click.assert_called_once()
+    poster.wait.until.assert_not_called()
+
+
+def test_extract_combobox_dropdown_options_uses_fast_js_path_when_driver_returns_list():
+    """Если dropdown.parent.execute_script возвращает список пар (el, text), XPath-цикл не запускается."""
+    leaf_hm = MagicMock()
+    leaf_zara = MagicMock()
+    fake_driver = MagicMock()
+    fake_driver.execute_script.return_value = [
+        [leaf_hm, "H&M"],
+        [leaf_zara, "Zara"],
+    ]
+
+    dropdown = MagicMock()
+    dropdown.parent = fake_driver
+
+    extracted = extract_combobox_dropdown_options(dropdown)
+    assert extracted == [
+        (leaf_hm, "H&M"),
+        (leaf_zara, "Zara"),
+    ]
+    dropdown.find_elements.assert_not_called()

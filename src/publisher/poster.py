@@ -1,5 +1,6 @@
 import time
 import re
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -516,10 +517,189 @@ class ShafaPoster:
         except Exception as e:
             logger.error(f"Не удалось выбрать состояние '{product.condition}': {e}")
 
-    def _focus_and_type_brand_query(self, brand_input, query_text: str, type_pause: float = 0.8):
-        """Фокусирует поле бренда, очищает предыдущий запрос и вводит строку поиска в React-Select."""
+    _BRAND_MENU_OPEN_TIMEOUT = 4.5
+    _BRAND_MENU_POLL_TIMEOUT = 2.5
+    _BRAND_MENU_POLL_INTERVAL = 0.25
+    _BRAND_LOADING_MARKERS = ("завантаження", "загрузка", "loading")
+
+    @classmethod
+    def _is_loading_brand_dropdown(cls, options_with_text: list[tuple]) -> bool:
+        """
+        Возвращает True, если меню ещё пустое или содержит только индикаторы загрузки
+        (например, 'Завантаження...' / 'Loading...').
+        """
+        if not options_with_text:
+            return True
+
+        for item in options_with_text:
+            raw_text = ""
+            if len(item) >= 2 and item[1] is not None:
+                raw_text = str(item[1]).strip().lower()
+            if not raw_text:
+                continue
+            if raw_text == "...":
+                continue
+
+            is_marker = False
+            for marker in cls._BRAND_LOADING_MARKERS:
+                if marker in raw_text:
+                    is_marker = True
+                    break
+            if not is_marker:
+                return False
+
+        return True
+
+    @staticmethod
+    def _format_dropdown_preview(options_with_text: list[tuple], limit: int = 5) -> list[str]:
+        """Возвращает первые limit текстов опций из меню для диагностического логирования."""
+        preview = []
+        for item in options_with_text:
+            if len(preview) >= limit:
+                break
+            if len(item) >= 2 and item[1] is not None:
+                text = str(item[1]).strip()
+                if text:
+                    preview.append(text)
+        return preview
+
+    def _find_visible_brand_dropdown(self, brand_input, allow_global_fallback: bool = True):
+        """
+        Ищет видимое выпадающее меню React-Select сначала относительно контейнера поля «Бренд»,
+        а затем (если allow_global_fallback=True) через общий SELECTOR_DROPDOWN_MENU_CSS.
+        """
+        scoped_xpaths = (
+            "./ancestor::div[position() <= 4]/div[contains(@class, 'menu')]",
+            "./ancestor::div[position() <= 4]//div[contains(@class, 'menu')]",
+        )
+        if brand_input is not None:
+            for xpath in scoped_xpaths:
+                try:
+                    candidates = brand_input.find_elements(By.XPATH, xpath)
+                    if isinstance(candidates, (list, tuple)):
+                        for candidate in candidates:
+                            try:
+                                if candidate.is_displayed():
+                                    return candidate
+                            except Exception:
+                                continue
+                except Exception:
+                    continue
+
+        if allow_global_fallback:
+            try:
+                global_candidates = self.driver.find_elements(
+                    By.CSS_SELECTOR,
+                    SELECTOR_DROPDOWN_MENU_CSS,
+                )
+                if isinstance(global_candidates, (list, tuple)):
+                    for candidate in global_candidates:
+                        try:
+                            if candidate.is_displayed():
+                                return candidate
+                        except Exception:
+                            continue
+            except Exception:
+                pass
+
+        return None
+
+    def _wait_for_brand_dropdown(self, brand_input, timeout: float = _BRAND_MENU_OPEN_TIMEOUT):
+        """
+        Ожидает открытия выпадающего меню поля «Бренд» за короткий таймаут.
+        Предпочитает контейнер самого поля «Бренд» с фоллбэком на SELECTOR_DROPDOWN_MENU_CSS.
+        """
+        if isinstance(self.wait, WebDriverWait):
+            short_wait = WebDriverWait(self.driver, timeout)
+            return short_wait.until(
+                lambda _drv: self._find_visible_brand_dropdown(
+                    brand_input,
+                    allow_global_fallback=True,
+                )
+            )
+
+        scoped_dropdown = self._find_visible_brand_dropdown(
+            brand_input,
+            allow_global_fallback=False,
+        )
+        if scoped_dropdown is not None:
+            return scoped_dropdown
+
+        return self.wait.until(
+            EC.visibility_of_element_located((By.CSS_SELECTOR, SELECTOR_DROPDOWN_MENU_CSS))
+        )
+
+    def _poll_brand_dropdown_options(
+        self,
+        brand_input,
+        dropdown,
+        poll_timeout: float = _BRAND_MENU_POLL_TIMEOUT,
+        poll_interval: float = _BRAND_MENU_POLL_INTERVAL,
+    ) -> list[tuple]:
+        """
+        Опрашивает открытое выпадающее меню до ~2.5 сек, если оно пустое или в нём ещё
+        отображается индикатор загрузки ('Завантаження' / 'Loading').
+        """
+        deadline = time.monotonic() + poll_timeout
+        max_polls = int(poll_timeout / poll_interval) + 1
+        if max_polls < 1:
+            max_polls = 1
+
+        active_dropdown = dropdown
+        options_with_text = []
+        poll_index = 0
+
+        while poll_index < max_polls:
+            poll_index += 1
+            try:
+                if active_dropdown is not None:
+                    options_with_text = extract_combobox_dropdown_options(active_dropdown)
+                else:
+                    options_with_text = []
+            except StaleElementReferenceException:
+                active_dropdown = self._find_visible_brand_dropdown(
+                    brand_input,
+                    allow_global_fallback=isinstance(self.wait, WebDriverWait),
+                )
+                options_with_text = []
+                if active_dropdown is not None:
+                    try:
+                        options_with_text = extract_combobox_dropdown_options(active_dropdown)
+                    except Exception:
+                        options_with_text = []
+            except Exception as err:
+                logger.warning(f"Ошибка при чтении опций выпадающего меню бренда: {type(err).__name__}: {err}")
+                options_with_text = []
+
+            if not self._is_loading_brand_dropdown(options_with_text):
+                return options_with_text
+
+            if poll_index >= max_polls or time.monotonic() >= deadline:
+                break
+
+            time.sleep(poll_interval)
+            if active_dropdown is None:
+                active_dropdown = self._find_visible_brand_dropdown(
+                    brand_input,
+                    allow_global_fallback=isinstance(self.wait, WebDriverWait),
+                )
+
+        return options_with_text
+
+    def _focus_and_type_brand_query(
+        self,
+        brand_input,
+        query_text: str,
+        type_pause: float = 0.8,
+        use_send_keys: bool = False,
+    ):
+        """
+        Фокусирует поле бренда, очищает предыдущий запрос и вводит строку поиска в React-Select.
+        При use_send_keys=True перефокусирует поле и использует реальный ввод send_keys + Keys.ARROW_DOWN.
+        """
         try:
             self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", brand_input)
+            time.sleep(0.2)
         except Exception:
             pass
 
@@ -531,8 +711,27 @@ class ShafaPoster:
             except Exception:
                 pass
 
-        self._safe_input(brand_input, "")
-        self._safe_input(brand_input, query_text)
+        if use_send_keys:
+            self._safe_input(brand_input, "")
+            try:
+                brand_input.send_keys(Keys.CONTROL, "a")
+                brand_input.send_keys(Keys.BACKSPACE)
+            except Exception:
+                pass
+            try:
+                brand_input.send_keys(query_text)
+                time.sleep(0.25)
+                brand_input.send_keys(Keys.ARROW_DOWN)
+            except Exception as err:
+                logger.warning(
+                    f"Ошибка send_keys при повторном вводе бренда '{query_text}': "
+                    f"{type(err).__name__}: {err}"
+                )
+                self._safe_input(brand_input, query_text)
+        else:
+            self._safe_input(brand_input, "")
+            self._safe_input(brand_input, query_text)
+
         if type_pause > 0:
             time.sleep(type_pause)
 
@@ -542,29 +741,106 @@ class ShafaPoster:
         query_text: str,
         target_brand: str,
         type_pause: float = 0.8,
+        menu_timeout: float = _BRAND_MENU_OPEN_TIMEOUT,
     ) -> tuple[bool, str, float]:
         """
-        Вводит query_text в поле бренда, читает варианты из выпадающего меню и кликает ТОЛЬКО по тому варианту,
-        который прошёл проверку совпадения с target_brand (без учёта регистра, лишних пробелов и спецсимволов).
-        Никогда не кликает по первому случайному элементу списка.
+        Вводит query_text в поле бренда, ожидает открытия меню (с повторной попыткой через
+        перефокусировку и send_keys + ARROW_DOWN при таймауте/пустом меню), опрашивает подгрузку
+        опций и кликает ТОЛЬКО по варианту, прошедшему проверку совпадения с target_brand.
         """
-        self._focus_and_type_brand_query(brand_input, query_text, type_pause=type_pause)
-        try:
-            dropdown = self.wait.until(
-                EC.visibility_of_element_located((By.CSS_SELECTOR, SELECTOR_DROPDOWN_MENU_CSS))
+        max_attempts = 2
+        for attempt in range(1, max_attempts + 1):
+            use_send_keys = False
+            if attempt > 1:
+                use_send_keys = True
+
+            self._focus_and_type_brand_query(
+                brand_input,
+                query_text,
+                type_pause=type_pause,
+                use_send_keys=use_send_keys,
             )
-            options_with_text = extract_combobox_dropdown_options(dropdown)
-            best_option, best_text, best_score = find_best_brand_option(options_with_text, target_brand)
+
+            try:
+                dropdown = self._wait_for_brand_dropdown(brand_input, timeout=menu_timeout)
+            except TimeoutException:
+                if attempt < max_attempts:
+                    logger.warning(
+                        f"Меню бренда не открылось за {menu_timeout:.1f}с по запросу '{query_text}' "
+                        f"(попытка {attempt}/{max_attempts}, TimeoutException). "
+                        f"Повторяем с перефокусировкой и send_keys..."
+                    )
+                    continue
+                logger.warning(
+                    f"Меню бренда не открылось за {menu_timeout:.1f}с по запросу '{query_text}' "
+                    f"для '{target_brand}' после {max_attempts} попыток (TimeoutException)."
+                )
+                return False, "", 0.0
+            except Exception as err:
+                if attempt < max_attempts:
+                    logger.warning(
+                        f"Ошибка ожидания меню бренда по запросу '{query_text}' "
+                        f"(попытка {attempt}/{max_attempts}): {type(err).__name__}: {err}. Повторяем..."
+                    )
+                    continue
+                logger.warning(
+                    f"Ошибка ожидания меню бренда по запросу '{query_text}' "
+                    f"для '{target_brand}': {type(err).__name__}: {err}"
+                )
+                return False, "", 0.0
+
+            options_with_text = self._poll_brand_dropdown_options(brand_input, dropdown)
+            if self._is_loading_brand_dropdown(options_with_text):
+                preview = self._format_dropdown_preview(options_with_text, limit=5)
+                if attempt < max_attempts:
+                    logger.warning(
+                        f"Меню бренда по запросу '{query_text}' пустое или не завершило загрузку "
+                        f"(попытка {attempt}/{max_attempts}, опций: {len(options_with_text)}, "
+                        f"первые 5: {preview}). Повторяем..."
+                    )
+                    continue
+                logger.warning(
+                    f"Меню бренда по запросу '{query_text}' для '{target_brand}' пустое или "
+                    f"зависло на загрузке после {max_attempts} попыток "
+                    f"(опций: {len(options_with_text)}, первые 5: {preview})."
+                )
+                return False, "", 0.0
+
+            best_option, best_text, best_score = find_best_brand_option(
+                options_with_text,
+                target_brand,
+            )
             if best_option is not None and best_score > 0.0:
-                self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", best_option)
-                time.sleep(0.2)
                 try:
-                    best_option.click()
-                except Exception:
-                    self.driver.execute_script("arguments[0].click();", best_option)
-                return True, best_text, best_score
-        except Exception:
-            pass
+                    self.driver.execute_script(
+                        "arguments[0].scrollIntoView({block: 'center'});",
+                        best_option,
+                    )
+                    time.sleep(0.2)
+                    try:
+                        best_option.click()
+                    except Exception:
+                        self.driver.execute_script("arguments[0].click();", best_option)
+                    return True, best_text, best_score
+                except Exception as err:
+                    if attempt < max_attempts:
+                        logger.warning(
+                            f"Ошибка клика по бренду '{best_text}' по запросу '{query_text}' "
+                            f"(попытка {attempt}/{max_attempts}): {type(err).__name__}: {err}. Повторяем..."
+                        )
+                        continue
+                    logger.warning(
+                        f"Не удалось кликнуть по бренду '{best_text}' для '{target_brand}': "
+                        f"{type(err).__name__}: {err}"
+                    )
+                    return False, "", 0.0
+
+            preview = self._format_dropdown_preview(options_with_text, limit=5)
+            logger.warning(
+                f"Бренд '{target_brand}' не сматчился по запросу '{query_text}' "
+                f"(прочитано опций: {len(options_with_text)}, первые 5: {preview})."
+            )
+            return False, "", 0.0
 
         return False, "", 0.0
 

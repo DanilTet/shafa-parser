@@ -110,10 +110,56 @@ def extract_combobox_dropdown_options(dropdown) -> list[tuple]:
     """
     Извлекает список листовых пунктов (element, text) из открытого меню React-Select,
     отсеивая родительские контейнеры со склеенным многострочным текстом.
+    Использует быстрый одноразовый JS-проход при наличии реального WebDriver (dropdown.parent)
+    и безопасный Selenium-фоллбэк для совместимости с моками.
     """
     result = []
     if dropdown is None:
         return result
+
+    driver = getattr(dropdown, "parent", None)
+    if driver is not None and hasattr(driver, "execute_script"):
+        try:
+            js_extract = """
+            const root = arguments[0];
+            const divs = root.querySelectorAll('div');
+            const out = [];
+            for (let i = 0; i < divs.length; i++) {
+                const el = divs[i];
+                const rawText = (typeof el.innerText === 'string') ? el.innerText : (el.textContent || '');
+                const txt = rawText.trim();
+                if (!txt || txt.indexOf('\\n') !== -1) {
+                    continue;
+                }
+                const children = el.querySelectorAll('div');
+                let hasTextChild = false;
+                for (let j = 0; j < children.length; j++) {
+                    const child = children[j];
+                    const childRaw = (typeof child.innerText === 'string') ? child.innerText : (child.textContent || '');
+                    if (childRaw.trim()) {
+                        hasTextChild = true;
+                        break;
+                    }
+                }
+                if (!hasTextChild) {
+                    out.push([el, txt]);
+                }
+            }
+            return out;
+            """
+            js_options = driver.execute_script(js_extract, dropdown)
+            if isinstance(js_options, (list, tuple)):
+                for pair in js_options:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        option_el = pair[0]
+                        raw_pair_text = pair[1]
+                        if option_el is not None and raw_pair_text is not None:
+                            clean_pair_text = str(raw_pair_text).strip()
+                            if clean_pair_text:
+                                result.append((option_el, clean_pair_text))
+                return result
+        except Exception:
+            pass
 
     raw_divs = dropdown.find_elements(By.XPATH, ".//div")
     if not isinstance(raw_divs, (list, tuple)):
