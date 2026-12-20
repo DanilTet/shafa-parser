@@ -329,3 +329,84 @@ def test_hybrid_poster_propagates_auth_error_after_cookie_resync():
 
     # Должен был попытаться 2 раза (первый раз + 1 ретрай после форс-синхронизации cookies)
     assert mock_api.publish.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# 5. Тесты ускорения: 3-поточный UploadPhoto и prefetch следующего товара
+# ---------------------------------------------------------------------------
+def test_api_poster_parallel_upload_preserves_exact_photo_order(tmp_path):
+    import time
+
+    paths = []
+    for i in range(4):
+        p = tmp_path / f"img_{i}.jpg"
+        p.write_bytes(b"\xff\xd8\xff\xe0DATA")
+        paths.append(str(p))
+
+    mock_client = MagicMock(spec=ShafaGraphQLClient)
+
+    def slow_first_upload(file_path):
+        idx = int(os.path.basename(file_path).split("_")[1].split(".")[0])
+        # Первое фото специально грузится дольше остальных
+        time.sleep((3 - idx) * 0.02)
+        return {"idStr": f"photo_{idx}"}
+
+    mock_client.upload_photo.side_effect = slow_first_upload
+
+    poster = ShafaApiPoster(client=mock_client)
+    ids = poster._upload_all_photos(paths)
+    assert ids == ["photo_0", "photo_1", "photo_2", "photo_3"]
+
+
+def test_pipeline_runner_prefetches_next_item_during_antiban_pause(tmp_path):
+    import time
+    from src.sync.pipeline_runner import PipelineRunner
+
+    fake_browser = MagicMock()
+    fake_browser.driver = None
+    fake_browser.is_authorized.return_value = True
+
+    fake_poster = MagicMock()
+    fake_poster.is_api_authorized.return_value = True
+    fake_poster.publish.side_effect = [
+        "https://shafa.ua/uk/women/kurtki/1001-first",
+        "https://shafa.ua/uk/women/kurtki/1002-second",
+    ]
+
+    parse_calls = []
+
+    def fake_parse(url, fallback_driver=None):
+        parse_calls.append(url)
+        return Product(
+            title=f"Item {len(parse_calls)}",
+            price="500",
+            description="Desc",
+            condition="Новий",
+            brand="Zara",
+            original_url=url,
+            downloaded_images=[f"img_{len(parse_calls)}.jpg"],
+        )
+
+    fake_parser = MagicMock()
+    fake_parser.parse_item.side_effect = fake_parse
+
+    runner = PipelineRunner(
+        browser=fake_browser,
+        poster=fake_poster,
+        parser=fake_parser,
+        prepare_images_fn=lambda imgs, folder: imgs,
+        pause_min=0.05,
+        pause_max=0.05,
+        state_path=str(tmp_path / "state.json"),
+    )
+
+    urls = [
+        "https://shafa.ua/uk/item/111-first",
+        "https://shafa.ua/uk/item/222-second",
+    ]
+    summary = runner.run_manual_urls(urls=urls, auto_publish=True)
+
+    assert summary["success"] == 2
+    assert summary["failed"] == 0
+    # Второй товар был предзагружен ровно 1 раз (не парсился повторно!)
+    assert parse_calls == urls

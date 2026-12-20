@@ -10,6 +10,7 @@
 - обнаружение слёта авторизации и капчи/антибот-блока внутри цикла с постановкой на паузу
   (без провала оставшейся очереди в статус failed).
 """
+import concurrent.futures
 import random
 import re
 import time
@@ -547,6 +548,18 @@ class PipelineRunner:
             }
 
         queue_len = len(queue_items)
+        prefetch_enabled = bool(auto_publish and getattr(app_config, "ENABLE_NEXT_ITEM_PREFETCH", True))
+        prefetch_executor = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            if prefetch_enabled and queue_len > 1
+            else None
+        )
+        prefetched_state: tuple[str, concurrent.futures.Future] | None = None
+
+        def _prefetch_item_task(target_url: str):
+            p_data = self.parser.parse_item(target_url, fallback_driver=None)
+            p_imgs = self.prepare_images_fn(p_data.downloaded_images, self.cropped_folder)
+            return p_data, p_imgs
 
         for idx, item in enumerate(queue_items):
             if should_stop_fn is not None and should_stop_fn():
@@ -610,19 +623,30 @@ class PipelineRunner:
                 start_time = time.perf_counter()
 
                 try:
-                    product_data = self.parser.parse_item(
-                        url,
-                        fallback_driver=getattr(self.browser, "driver", None),
-                    )
+                    used_prefetch = False
+                    if attempt == 1 and prefetched_state is not None and prefetched_state[0] == url:
+                        prefetched_future = prefetched_state[1]
+                        prefetched_state = None
+                        product_data, processed_images = prefetched_future.result()
+                        used_prefetch = True
+                        logger.info(f"⚡ [Prefetch] Использованы предзагруженные данные и фото для: {url}")
+                    else:
+                        if prefetched_state is not None and prefetched_state[0] == url:
+                            prefetched_state = None
+                        product_data = self.parser.parse_item(
+                            url,
+                            fallback_driver=getattr(self.browser, "driver", None),
+                        )
+                        processed_images = self.prepare_images_fn(
+                            product_data.downloaded_images,
+                            self.cropped_folder,
+                        )
+
                     parsed_product = product_data
                     if save_single_item_files:
                         save_product_to_txt(product_data, INFO_TXT_PATH)
                         save_product_to_json(product_data, INFO_JSON_PATH)
 
-                    processed_images = self.prepare_images_fn(
-                        product_data.downloaded_images,
-                        self.cropped_folder,
-                    )
                     new_url = self.poster.publish(
                         product_data,
                         processed_images,
@@ -825,10 +849,21 @@ class PipelineRunner:
                         self.poster.wait = self.browser.wait
                         self.poster._initial_tab_consumed = False
 
-            # 3. Случайная антибан-пауза между товарами (если не было ручной паузы на пачке)
+            # 3. Случайная антибан-пауза между товарами (параллельно предзагружаем следующий товар)
             if not paused_for_batch:
                 if should_stop_fn is None or not should_stop_fn():
+                    if prefetch_executor is not None and (idx + 1) < queue_len:
+                        next_url = queue_items[idx + 1].get("url")
+                        if next_url:
+                            logger.debug(f"⚡ [Prefetch] Фоновая предзагрузка следующего товара: {next_url}")
+                            prefetched_state = (
+                                next_url,
+                                prefetch_executor.submit(_prefetch_item_task, next_url),
+                            )
                     self._sleep_antiban()
+
+        if prefetch_executor is not None:
+            prefetch_executor.shutdown(wait=False, cancel_futures=True)
 
         if measured_items > 0:
             final_avg_time = round(total_time / measured_items, 2)

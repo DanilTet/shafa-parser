@@ -1,3 +1,4 @@
+import concurrent.futures
 import os
 import re
 import time
@@ -41,7 +42,7 @@ def create_retry_session(
         allowed_methods=["HEAD", "GET", "OPTIONS"],
         raise_on_status=False,
     )
-    adapter = HTTPAdapter(max_retries=retry_strategy)
+    adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=8, pool_maxsize=8)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
@@ -183,22 +184,38 @@ class ImageDownloader:
         urls: list,
         item_url: str = None,
         item_id: str = None,
+        max_workers: int = 3,
     ) -> list[str]:
-        """Скачивает все валидные фотографии товара в отдельную подпапку."""
+        """Скачивает все валидные фотографии товара в отдельную подпапку (параллельно с сохранением порядка)."""
         if not urls:
             return []
 
         target_dir = self.create_item_folder(item_url=item_url, item_id=item_id)
-        local_paths = []
-        index = 1
+        total = len(urls)
+        workers = max(1, min(int(max_workers or 1), total))
 
-        for photo_url in urls:
-            saved_path = self.download_single_image(photo_url, target_dir, index)
-            if saved_path:
-                local_paths.append(saved_path)
-                index += 1
+        if workers == 1 or total == 1:
+            local_paths = []
+            for idx, photo_url in enumerate(urls, start=1):
+                saved_path = self.download_single_image(photo_url, target_dir, idx)
+                if saved_path:
+                    local_paths.append(saved_path)
+            return local_paths
 
-        return local_paths
+        results: list[str | None] = [None] * total
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_pos = {
+                executor.submit(self.download_single_image, photo_url, target_dir, idx + 1): idx
+                for idx, photo_url in enumerate(urls)
+            }
+            for future in concurrent.futures.as_completed(future_to_pos):
+                pos = future_to_pos[future]
+                try:
+                    results[pos] = future.result()
+                except Exception as err:
+                    logger.error(f"Ошибка в потоке скачивания фото #{pos + 1}: {err}")
+
+        return [path for path in results if path]
 
     def close(self):
         """Закрывает собственную HTTP-сессию загрузчика."""

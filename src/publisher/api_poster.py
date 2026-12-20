@@ -2,8 +2,11 @@
 Публикация и управление товарами на Shafa.ua напрямую через GraphQL API.
 Используется как быстрый движок в ShafaPoster с автоматическим fallback на Selenium.
 """
+import concurrent.futures
 import re
 from urllib.parse import urlparse
+
+import src.config as app_config
 
 from src.api.shafa_graphql import (
     ShafaApiError,
@@ -386,16 +389,43 @@ class ShafaApiPoster:
         if not image_paths:
             raise ShafaApiError("Список фотографий пуст — публикация через API невозможна.")
 
-        photo_ids: list[str] = []
-        for idx, path in enumerate(image_paths[:MAX_UPLOAD_PHOTOS], start=1):
-            logger.info(f"[API] Загрузка фото {idx}/{min(len(image_paths), MAX_UPLOAD_PHOTOS)}...")
-            res = self.client.upload_photo(path)
-            id_str = res.get("idStr")
-            if id_str:
-                photo_ids.append(str(id_str))
+        selected_paths = list(image_paths[:MAX_UPLOAD_PHOTOS])
+        total = len(selected_paths)
+        workers = max(1, min(int(getattr(app_config, "API_PHOTO_UPLOAD_WORKERS", 3)), total))
 
+        if workers == 1 or total == 1:
+            photo_ids: list[str] = []
+            for idx, path in enumerate(selected_paths, start=1):
+                logger.info(f"[API] Загрузка фото {idx}/{total}...")
+                res = self.client.upload_photo(path)
+                id_str = res.get("idStr")
+                if id_str:
+                    photo_ids.append(str(id_str))
+            if not photo_ids:
+                raise ShafaApiError("Ни одно фото не было загружено через GraphQL API.")
+            return photo_ids
+
+        logger.info(f"[API] Параллельная загрузка {total} фото в {workers} потока...")
+        ordered_ids: list[str | None] = [None] * total
+
+        def _upload_one(pos: int, file_path: str) -> tuple[int, str | None]:
+            res = self.client.upload_photo(file_path)
+            id_str = res.get("idStr")
+            return pos, (str(id_str) if id_str else None)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(_upload_one, idx, path)
+                for idx, path in enumerate(selected_paths)
+            ]
+            for future in concurrent.futures.as_completed(futures):
+                pos, id_str = future.result()
+                ordered_ids[pos] = id_str
+
+        photo_ids = [pid for pid in ordered_ids if pid]
         if not photo_ids:
             raise ShafaApiError("Ни одно фото не было загружено через GraphQL API.")
+        logger.info(f"[API] Загружено фото: {len(photo_ids)}/{total} (порядок сохранён).")
         return photo_ids
 
     def publish(

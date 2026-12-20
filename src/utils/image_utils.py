@@ -15,10 +15,16 @@ def prepare_images_for_upload(input_paths: list, output_folder: str) -> list:
     
     os.makedirs(output_folder, exist_ok=True)
 
-    # 1. Безопасная очистка старых временных подпапок (с подавлением ошибок блокировки открытыми вкладками)
+    # 1. Безопасная очистка старых временных подпапок (не трогаем свежие < 120 сек ради prefetch)
+    now_ts = time.time()
     try:
         for entry in os.scandir(output_folder):
             try:
+                try:
+                    if (now_ts - entry.stat().st_mtime) < 120:
+                        continue
+                except OSError:
+                    pass
                 if entry.is_dir():
                     shutil.rmtree(entry.path, ignore_errors=True)
                 elif entry.is_file():

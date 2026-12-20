@@ -245,3 +245,6 @@ PUBLISHER_MODE = os.getenv("PUBLISHER_MODE", "api").strip().lower()  # "api" | "
 API_FALLBACK_TO_SELENIUM = os.getenv("API_FALLBACK_TO_SELENIUM", "true").strip().lower() not in ("0", "false", "no")
 API_REQUEST_TIMEOUT = 25
 API_UPLOAD_TIMEOUT = 45
+IMAGE_DOWNLOAD_WORKERS = 3
+API_PHOTO_UPLOAD_WORKERS = 3
+ENABLE_NEXT_ITEM_PREFETCH = True
