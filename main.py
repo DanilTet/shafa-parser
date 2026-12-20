@@ -930,7 +930,13 @@ class ShafaApp(ctk.CTk):
                 self.after(0, lambda m=msg: self.sync_status_label.configure(text=m))
                 return
             self._cleanup_closed_browser()
-            browser = BrowserManager(use_secondary_monitor=use_secondary_flag, hidden_mode=hidden_flag)
+            from src.config import PUBLISHER_MODE
+            lazy_browser = bool(autopublish_flag and PUBLISHER_MODE == "api")
+            browser = BrowserManager(
+                use_secondary_monitor=use_secondary_flag,
+                hidden_mode=hidden_flag,
+                auto_start=(not lazy_browser),
+            )
             self.active_browser = browser
             poster = ShafaPoster(
                 use_secondary_monitor=use_secondary_flag,
@@ -1318,7 +1324,13 @@ class ShafaApp(ctk.CTk):
                 logger.warning("⚠️ Профиль Chrome занят фоновой задачей (Telegram-ботом). Подождите завершения.")
                 return
             self._cleanup_closed_browser()
-            browser = BrowserManager(use_secondary_monitor=use_secondary_flag, hidden_mode=hidden_flag)
+            from src.config import PUBLISHER_MODE
+            lazy_browser = bool(autopublish_flag and PUBLISHER_MODE == "api")
+            browser = BrowserManager(
+                use_secondary_monitor=use_secondary_flag,
+                hidden_mode=hidden_flag,
+                auto_start=(not lazy_browser),
+            )
             self.active_browser = browser
             poster = ShafaPoster(
                 use_secondary_monitor=use_secondary_flag,

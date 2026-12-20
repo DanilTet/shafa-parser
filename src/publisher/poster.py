@@ -167,7 +167,7 @@ class ShafaPoster:
 
         if browser_manager is not None:
             self.browser = browser_manager
-            if self.browser.driver is None:
+            if self.browser.driver is None and self.publisher_mode != "api":
                 self.browser.start()
         else:
             logger.info("Запуск браузера для публикации...")
@@ -175,15 +175,49 @@ class ShafaPoster:
                 use_secondary_monitor=use_secondary_monitor,
                 hidden_mode=hidden_mode,
                 headless=headless,
+                auto_start=(self.publisher_mode != "api"),
             )
             self._owns_browser = True
 
         self.driver = self.browser.driver
         if self.browser.wait is not None:
             self.wait = self.browser.wait
-        else:
+        elif self.driver is not None:
             self.wait = WebDriverWait(self.driver, SELENIUM_WAIT_TIMEOUT)
+        else:
+            self.wait = None
         self._initial_tab_consumed = self.browser._initial_tab_consumed
+
+    def _ensure_browser_started(self):
+        """Лениво запускает Chrome, если он ещё не был запущен (для Selenium-режима или fallback)."""
+        browser = getattr(self, "browser", None)
+        if browser is not None and getattr(browser, "driver", None) is None:
+            browser.start()
+        if browser is not None:
+            self.driver = browser.driver
+            if browser.wait is not None:
+                self.wait = browser.wait
+            elif self.driver is not None:
+                self.wait = WebDriverWait(self.driver, SELENIUM_WAIT_TIMEOUT)
+
+    def is_api_authorized(self) -> bool:
+        """Проверяет авторизацию напрямую через GraphQL API по сохранённым cookies без запуска Chrome."""
+        if getattr(self, "publisher_mode", "selenium") != "api":
+            return False
+        try:
+            api_poster = self._get_api_poster()
+            if self.driver is not None and not self._api_cookies_synced:
+                self._sync_api_cookies_if_needed(force=False)
+            else:
+                api_poster.client.load_cookies_from_file()
+            viewer = api_poster.client.check_auth()
+            if viewer is not None:
+                account = viewer.get("username") or viewer.get("id")
+                logger.info(f"⚡ [API] Авторизация подтверждена без запуска браузера (аккаунт: {account})!")
+                return True
+        except Exception as e:
+            logger.debug(f"[API] Проверка авторизации по cookies не прошла: {e}")
+        return False
 
     def reveal_window(self, use_secondary_monitor: bool = True):
         """Мгновенно перемещает и разворачивает скрытый браузер на целевой монитор."""
@@ -265,6 +299,7 @@ class ShafaPoster:
                     "Переключаюсь на Selenium fallback..."
                 )
 
+        self._ensure_browser_started()
         browser = getattr(self, "browser", None)
         if browser is not None:
             browser._initial_tab_consumed = getattr(self, "_initial_tab_consumed", False)
@@ -1563,6 +1598,7 @@ class ShafaPoster:
             except Exception as e:
                 logger.warning(f"[API] Не удалось деактивировать через API ({e}), откатываюсь на Selenium...")
 
+        self._ensure_browser_started()
         browser = getattr(self, "browser", None)
         current_tab = self.driver.current_window_handle
         logger.info(f"Переход на старое объявление для деактивации: {original_url}")

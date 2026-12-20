@@ -335,8 +335,18 @@ class PipelineRunner:
         Проверяет авторизацию через browser.is_authorized(), не затирая открытые черновики:
         при auto_publish=False открывает временную вкладку для проверки и закрывает её.
         """
+        if auto_publish and getattr(self.browser, "driver", None) is None:
+            api_auth_fn = getattr(self.poster, "is_api_authorized", None)
+            if callable(api_auth_fn) and api_auth_fn():
+                return True
+
         if self.browser is None:
             return False
+
+        if getattr(self.browser, "driver", None) is None:
+            start_fn = getattr(self.browser, "start", None)
+            if callable(start_fn):
+                start_fn()
 
         driver = getattr(self.browser, "driver", None)
         opened_temp_tab = False
@@ -380,6 +390,10 @@ class PipelineRunner:
             logger.warning("🛑 Обнаружен слёт авторизации на Shafa.ua! Конвейер поставлен на паузу.")
 
         if self.browser is not None:
+            if getattr(self.browser, "driver", None) is None:
+                start_fn = getattr(self.browser, "start", None)
+                if callable(start_fn):
+                    start_fn()
             self.browser.reveal_window(use_secondary_monitor=use_secondary_monitor)
 
         callback = None
@@ -432,8 +446,19 @@ class PipelineRunner:
         hidden_mode: bool,
         use_secondary_monitor: bool,
         request_login_fn,
+        auto_publish: bool = False,
     ) -> bool:
         """Проверяет авторизацию перед стартом конвейера."""
+        if auto_publish and getattr(self.browser, "driver", None) is None:
+            api_auth_fn = getattr(self.poster, "is_api_authorized", None)
+            if callable(api_auth_fn) and api_auth_fn():
+                return True
+
+        if self.browser is not None and getattr(self.browser, "driver", None) is None:
+            start_fn = getattr(self.browser, "start", None)
+            if callable(start_fn):
+                start_fn()
+
         if self.browser.is_authorized():
             return True
 
@@ -503,6 +528,7 @@ class PipelineRunner:
             hidden_mode=hidden_mode,
             use_secondary_monitor=use_secondary_monitor,
             request_login_fn=request_login_fn,
+            auto_publish=auto_publish,
         ):
             return {
                 "total": total_items_count,

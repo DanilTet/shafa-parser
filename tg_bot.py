@@ -898,10 +898,12 @@ class TgWorkerManager:
 
             prepare_image_folder(SAVE_FOLDER)
 
+            from src.config import PUBLISHER_MODE
             browser = BrowserManager(
                 use_secondary_monitor=False,
                 hidden_mode=False,
                 headless=True,
+                auto_start=(PUBLISHER_MODE != "api"),
             )
             poster = ShafaPoster(
                 use_secondary_monitor=False,
