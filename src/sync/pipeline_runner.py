@@ -454,7 +454,10 @@ class PipelineRunner:
             if callable(api_auth_fn) and api_auth_fn():
                 return True
 
-        if self.browser is not None and getattr(self.browser, "driver", None) is None:
+        if self.browser is None:
+            return False
+
+        if getattr(self.browser, "driver", None) is None:
             start_fn = getattr(self.browser, "start", None)
             if callable(start_fn):
                 start_fn()
@@ -503,8 +506,8 @@ class PipelineRunner:
         success = initial_success
         failed = 0
         skipped = 0
-        total_time = 0.0
-        measured_items = 0
+        total_time: float = 0.0
+        measured_items: int = 0
         batch_filled_count = 0
         stopped = False
         published_items = []
