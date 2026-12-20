@@ -61,6 +61,24 @@ _UNAUTHENTICATED_MARKERS = (
 )
 
 
+_RETRYABLE_HTTP_STATUSES = {500, 502, 503, 504, 520, 521, 522, 523, 524}
+_API_TRANSIENT_MAX_ATTEMPTS = 3
+
+
+def _rewind_upload_files(files: dict[str, Any] | None) -> None:
+    """Перематывает файловые объекты в начало перед повторной отправкой multipart."""
+    if not files:
+        return
+    for val in files.values():
+        file_obj = val[1] if isinstance(val, tuple) and len(val) >= 2 else val
+        seek_fn = getattr(file_obj, "seek", None)
+        if callable(seek_fn):
+            try:
+                seek_fn(0)
+            except Exception:
+                pass
+
+
 # =============================================================================
 # ИСКЛЮЧЕНИЯ
 # =============================================================================
@@ -695,34 +713,59 @@ class ShafaGraphQLClient:
         headers = self._build_request_headers()
         req_timeout = timeout or (self.upload_timeout if files else self.timeout)
 
-        try:
-            if files is not None:
-                form_data = {
-                    "operationName": operation_name,
-                    "query": query,
-                    "variables": json.dumps(variables or {}, ensure_ascii=False),
-                }
-                response = self.session.post(
-                    self.graphql_url,
-                    data=form_data,
-                    files=files,
-                    headers=headers,
-                    timeout=req_timeout,
+        response = None
+        last_exc: Exception | None = None
+        for attempt in range(1, _API_TRANSIENT_MAX_ATTEMPTS + 1):
+            if attempt > 1:
+                _rewind_upload_files(files)
+            try:
+                if files is not None:
+                    form_data = {
+                        "operationName": operation_name,
+                        "query": query,
+                        "variables": json.dumps(variables or {}, ensure_ascii=False),
+                    }
+                    response = self.session.post(
+                        self.graphql_url,
+                        data=form_data,
+                        files=files,
+                        headers=headers,
+                        timeout=req_timeout,
+                    )
+                else:
+                    payload = {
+                        "operationName": operation_name,
+                        "query": query,
+                        "variables": variables or {},
+                    }
+                    response = self.session.post(
+                        self.graphql_url,
+                        json=payload,
+                        headers=headers,
+                        timeout=req_timeout,
+                    )
+            except requests.RequestException as err:
+                last_exc = err
+                if attempt < _API_TRANSIENT_MAX_ATTEMPTS:
+                    delay = 0.8 * attempt
+                    logger.debug(
+                        f"[API] Сетевой сбой при {operation_name} ({err}), повтор {attempt + 1}/{_API_TRANSIENT_MAX_ATTEMPTS} через {delay:.1f}с"
+                    )
+                    time.sleep(delay)
+                    continue
+                raise ShafaApiError(f"Сетевая ошибка при GraphQL-запросе {operation_name}: {err}") from err
+
+            if response.status_code in _RETRYABLE_HTTP_STATUSES and attempt < _API_TRANSIENT_MAX_ATTEMPTS:
+                delay = 0.8 * attempt
+                logger.debug(
+                    f"[API] Временный HTTP {response.status_code} при {operation_name}, повтор {attempt + 1}/{_API_TRANSIENT_MAX_ATTEMPTS} через {delay:.1f}с"
                 )
-            else:
-                payload = {
-                    "operationName": operation_name,
-                    "query": query,
-                    "variables": variables or {},
-                }
-                response = self.session.post(
-                    self.graphql_url,
-                    json=payload,
-                    headers=headers,
-                    timeout=req_timeout,
-                )
-        except requests.RequestException as err:
-            raise ShafaApiError(f"Сетевая ошибка при GraphQL-запросе {operation_name}: {err}") from err
+                time.sleep(delay)
+                continue
+            break
+
+        if response is None:
+            raise ShafaApiError(f"Нет ответа при GraphQL-запросе {operation_name}: {last_exc}")
 
         status = response.status_code
         content_type = (response.headers.get("Content-Type") or "").lower()

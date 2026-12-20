@@ -410,3 +410,41 @@ def test_pipeline_runner_prefetches_next_item_during_antiban_pause(tmp_path):
     assert summary["failed"] == 0
     # Второй товар был предзагружен ровно 1 раз (не парсился повторно!)
     assert parse_calls == urls
+
+
+def test_graphql_client_retries_on_transient_520_and_rewinds_file(tmp_path):
+    img_path = tmp_path / "retry_photo.jpg"
+    img_path.write_bytes(b"\xff\xd8\xff\xe0RETRYDATA")
+
+    client = ShafaGraphQLClient(auto_load_cookies=False)
+    client.session.cookies.set("shafa_csrftoken", "csrf_ok", domain="shafa.ua")
+
+    attempts = []
+
+    def flaky_post(url, **kwargs):
+        file_obj = kwargs["files"]["file"][1]
+        content = file_obj.read()
+        attempts.append(content)
+        if len(attempts) == 1:
+            return _FakeResponse(status_code=520, text="Cloudflare 520 Error")
+        return _FakeResponse(
+            200,
+            {
+                "data": {
+                    "uploadPhoto": {
+                        "idStr": "recovered_id_520",
+                        "thumbnailUrl": "https://img/t.jpg",
+                        "originalUrl": "https://img/o.jpg",
+                        "errors": None,
+                    }
+                }
+            },
+        )
+
+    client.session.post = MagicMock(side_effect=flaky_post)
+    with patch("src.api.shafa_graphql.time.sleep", return_value=None):
+        res = client.upload_photo(str(img_path))
+
+    assert res["idStr"] == "recovered_id_520"
+    assert len(attempts) == 2
+    assert attempts[0] == attempts[1] == b"\xff\xd8\xff\xe0RETRYDATA"

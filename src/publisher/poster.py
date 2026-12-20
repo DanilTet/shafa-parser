@@ -191,7 +191,8 @@ class ShafaPoster:
     def _ensure_browser_started(self):
         """Лениво запускает Chrome, если он ещё не был запущен (для Selenium-режима или fallback)."""
         browser = getattr(self, "browser", None)
-        if browser is not None and getattr(browser, "driver", None) is None:
+        was_stopped = browser is not None and getattr(browser, "driver", None) is None
+        if was_stopped:
             browser.start()
         if browser is not None:
             self.driver = browser.driver
@@ -199,6 +200,12 @@ class ShafaPoster:
                 self.wait = browser.wait
             elif self.driver is not None:
                 self.wait = WebDriverWait(self.driver, SELENIUM_WAIT_TIMEOUT)
+            if was_stopped and self.driver is not None:
+                try:
+                    self.driver.get(SHAFA_NEW_ITEM_URL)
+                    time.sleep(2.0)
+                except Exception:
+                    pass
 
     def is_api_authorized(self) -> bool:
         """Проверяет авторизацию напрямую через GraphQL API по сохранённым cookies без запуска Chrome."""
