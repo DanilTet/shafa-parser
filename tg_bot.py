@@ -32,6 +32,7 @@ from src.dictionaries import UI_PLACEHOLDER_TITLES
 from src.publisher.poster import ShafaPoster
 from src.scraper.parser import ShafaParser
 from src.scraper.profile_scanner import ProfileScanner
+from src.sync.category_utils import format_category_label
 from src.sync.pipeline_runner import PipelineRunner
 from src.sync.profile_store import ProfileStore
 from src.sync.sold_checker import SoldChecker
@@ -67,6 +68,9 @@ BTN_STATUS_QUEUE = "Статус / Очередь"
 
 POWER_CHECK_INTERVAL_SECONDS = 30.0
 TELEGRAM_MAX_CHUNK_LEN = 3800
+CATEGORIES_PER_PAGE = 8
+MANUAL_ITEMS_PER_PAGE = 6
+MANUAL_BUTTON_TITLE_MAX_LEN = 32
 
 
 def ensure_safe_stdio():
@@ -236,6 +240,313 @@ def build_scan_limit_inline_keyboard(profile_name: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+class ScanSelectionState:
+    """
+    Хранит в памяти состояние навигации «Скан и перенос» по user_id,
+    чтобы все callback_data оставались короткими (< 64 байт).
+    """
+
+    def __init__(self):
+        self._sessions: dict[int, dict] = {}
+
+    def get(self, user_id: int) -> dict:
+        if user_id not in self._sessions:
+            self._sessions[user_id] = {
+                "profiles": [],
+                "profile": None,
+                "categories": [],
+                "cat_page": 0,
+                "category_key": None,
+                "category_label": "Все категории",
+                "category_count": 0,
+                "manual_items": [],
+                "manual_page": 0,
+                "selected_ids": [],
+            }
+        return self._sessions[user_id]
+
+    def clear(self, user_id: int):
+        if user_id in self._sessions:
+            del self._sessions[user_id]
+
+
+def build_scan_profiles_inline_keyboard(profiles: list[str]) -> InlineKeyboardMarkup:
+    """Строит Inline-клавиатуру выбора профиля донора с короткими индексными callback_data."""
+    rows = []
+    for idx, prof in enumerate(profiles):
+        rows.append([
+            InlineKeyboardButton(
+                text=f"👤 {prof}",
+                callback_data=f"sp:{idx}",
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton(
+            text="✖️ Отмена",
+            callback_data="menu_cancel",
+        )
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_scan_mode_inline_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура выбора режима после выбора профиля в «Скан и перенос»."""
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="🔄 Обновить скан и выбрать категорию",
+                callback_data="sm:scan",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📂 Категории из базы",
+                callback_data="sm:db",
+            )
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="scan_back"),
+            InlineKeyboardButton(text="✖️ Отмена", callback_data="menu_cancel"),
+        ],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_categories_menu(
+    profile_name: str,
+    categories: list[dict],
+    page: int = 0,
+    per_page: int = CATEGORIES_PER_PAGE,
+    prefix_note: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит текст и Inline-клавиатуру меню категорий с пагинацией (8 на страницу)."""
+    total_pending = 0
+    for cat in categories:
+        total_pending += int(cat.get("count", 0))
+
+    if total_pending == 0 or len(categories) == 0:
+        header_parts = []
+        if prefix_note:
+            header_parts.append(prefix_note)
+        header_parts.append(
+            f"📂 Профиль «{profile_name}»: в базе нет товаров со статусом pending."
+        )
+        rows = [
+            [
+                InlineKeyboardButton(
+                    text="🔄 Обновить скан и выбрать категорию",
+                    callback_data="sm:scan",
+                )
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ Назад", callback_data="scan_back"),
+                InlineKeyboardButton(text="✖️ Отмена", callback_data="menu_cancel"),
+            ],
+        ]
+        return "\n\n".join(header_parts), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    total_pages = (len(categories) + per_page - 1) // per_page
+    if page < 0:
+        page = 0
+    if page >= total_pages:
+        page = total_pages - 1
+
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"Все категории (всего {total_pending})",
+                callback_data="sc:all",
+            )
+        ]
+    ]
+
+    start_idx = page * per_page
+    end_idx = start_idx + per_page
+    if end_idx > len(categories):
+        end_idx = len(categories)
+
+    for idx in range(start_idx, end_idx):
+        cat = categories[idx]
+        cat_label = str(cat.get("category_label", "Інше"))
+        cat_cnt = int(cat.get("count", 0))
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{cat_label} ({cat_cnt} шт.)",
+                callback_data=f"sc:{idx}",
+            )
+        ])
+
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="◀️", callback_data=f"scp:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton(text="▶️", callback_data=f"scp:{page + 1}"))
+        rows.append(nav_row)
+
+    rows.append([
+        InlineKeyboardButton(text="⬅️ Назад", callback_data="sc:back"),
+        InlineKeyboardButton(text="✖️ Отмена", callback_data="menu_cancel"),
+    ])
+
+    text_lines = []
+    if prefix_note:
+        text_lines.append(prefix_note)
+    text_lines.append(f"📂 Профиль: {profile_name}")
+    text_lines.append(
+        f"Выберите категорию (pending: {total_pending} шт., стр. {page + 1}/{total_pages}):"
+    )
+    return "\n".join(text_lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_category_volume_menu(
+    profile_name: str,
+    category_label: str,
+    pending_count: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит текст и клавиатуру выбора объёма переноса в выбранной категории."""
+    text = (
+        f"👤 Профиль: {profile_name}\n"
+        f"📁 Категория: {category_label}\n"
+        f"Ожидают переноса (pending): {pending_count} шт.\n\n"
+        "Выберите объём для переноса:"
+    )
+    rows = [
+        [
+            InlineKeyboardButton(text="Первые 5", callback_data="sv:5"),
+            InlineKeyboardButton(text="Первые 10", callback_data="sv:10"),
+        ],
+        [
+            InlineKeyboardButton(text="Все в категории", callback_data="sv:all"),
+        ],
+        [
+            InlineKeyboardButton(text="☑️ Выбрать вручную", callback_data="sv:man"),
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ Назад к категориям", callback_data="sv:back"),
+            InlineKeyboardButton(text="✖️ Отмена", callback_data="menu_cancel"),
+        ],
+    ]
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_manual_item_price(raw_price) -> str:
+    """Форматирует цену товара для отображения в списке ручного выбора."""
+    if raw_price is None:
+        return ""
+    price_str = str(raw_price).strip()
+    if not price_str:
+        return ""
+    if "грн" in price_str.lower():
+        return price_str
+    return f"{price_str} грн"
+
+
+def build_manual_selection_menu(
+    profile_name: str,
+    category_label: str,
+    items: list[dict],
+    selected_ids: list[str],
+    page: int = 0,
+    per_page: int = MANUAL_ITEMS_PER_PAGE,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """
+    Строит постраничное меню ручного выбора pending-товаров (по 6 шт. на страницу)
+    с кликабельными ссылками доноров в тексте сообщения.
+    """
+    if not items:
+        rows = [
+            [
+                InlineKeyboardButton(text="⬅️ Назад к категориям", callback_data="sv:back"),
+                InlineKeyboardButton(text="✖️ Отмена", callback_data="menu_cancel"),
+            ]
+        ]
+        return (
+            f"📂 Профиль: {profile_name}\n📁 Категория: {category_label}\n"
+            "В этой категории нет товаров со статусом pending.",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+
+    selected_set = set()
+    for raw_sid in selected_ids:
+        selected_set.add(str(raw_sid))
+
+    total_pages = (len(items) + per_page - 1) // per_page
+    if page < 0:
+        page = 0
+    if page >= total_pages:
+        page = total_pages - 1
+
+    start_idx = page * per_page
+    end_idx = start_idx + per_page
+    if end_idx > len(items):
+        end_idx = len(items)
+
+    text_lines = [
+        f"☑️ Ручной выбор — {profile_name}",
+        f"📁 {category_label} | Стр. {page + 1}/{total_pages} | Выбрано: {len(selected_set)} шт.",
+        "",
+    ]
+    rows = []
+
+    for idx in range(start_idx, end_idx):
+        item = items[idx]
+        item_id = str(item.get("item_id", "") or "")
+        if item_id in selected_set:
+            mark = "✅"
+        else:
+            mark = "⬜"
+
+        raw_title = item.get("title", "")
+        if not raw_title:
+            raw_title = f"Товар #{item_id}"
+        short_title = format_short_title(raw_title, max_chars=MANUAL_BUTTON_TITLE_MAX_LEN)
+        price_str = format_manual_item_price(item.get("price"))
+
+        if price_str:
+            btn_text = f"{mark} {short_title} • {price_str}"
+            line_head = f"{idx + 1}. {mark} {short_title} • {price_str}"
+        else:
+            btn_text = f"{mark} {short_title}"
+            line_head = f"{idx + 1}. {mark} {short_title}"
+
+        rows.append([
+            InlineKeyboardButton(
+                text=btn_text,
+                callback_data=f"mt:{idx}",
+            )
+        ])
+
+        donor_url = str(item.get("url", "") or "").strip()
+        if donor_url:
+            text_lines.append(f"{line_head}\n{donor_url}")
+        else:
+            text_lines.append(line_head)
+
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="◀️", callback_data=f"mp:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton(text="▶️", callback_data=f"mp:{page + 1}"))
+        rows.append(nav_row)
+
+    rows.append([
+        InlineKeyboardButton(
+            text=f"🚀 Выставить выбранные ({len(selected_set)})",
+            callback_data="mgo",
+        )
+    ])
+    rows.append([
+        InlineKeyboardButton(text="⬅️ Назад", callback_data="mback"),
+        InlineKeyboardButton(text="✖️ Отмена", callback_data="menu_cancel"),
+    ])
+
+    return "\n".join(text_lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def get_scannable_donor_profiles(profile_store: ProfileStore) -> list[str]:
     """Возвращает сохранённые профили реальных продавцов-доноров (без виртуального tg_manual)."""
     all_saved = profile_store.get_saved_profiles()
@@ -323,12 +634,38 @@ class TgWorkerManager:
             "profile": profile_name,
         })
 
-    async def enqueue_scan_and_transfer(self, chat_id: int, profile_name: str, limit: int | None):
+    async def enqueue_scan_only(
+        self,
+        chat_id: int,
+        user_id: int,
+        profile_name: str,
+        on_complete_cb=None,
+    ):
+        await self._task_queue.put({
+            "kind": "scan_only",
+            "chat_id": chat_id,
+            "user_id": user_id,
+            "profile": profile_name,
+            "on_complete_cb": on_complete_cb,
+        })
+
+    async def enqueue_scan_and_transfer(
+        self,
+        chat_id: int,
+        profile_name: str,
+        limit: int | None,
+        category_key: str = None,
+        selected_item_ids: list[str] = None,
+        skip_scan: bool = False,
+    ):
         await self._task_queue.put({
             "kind": "scan_and_transfer",
             "chat_id": chat_id,
             "profile": profile_name,
             "limit": limit,
+            "category_key": category_key,
+            "selected_item_ids": selected_item_ids,
+            "skip_scan": skip_scan,
         })
 
     async def _send_report(self, chat_id: int | None, text: str):
@@ -376,15 +713,51 @@ class TgWorkerManager:
                     report_text = await asyncio.to_thread(self._execute_audit_sync, prof)
                     await self._send_report(chat_id, report_text)
 
+                elif kind == "scan_only":
+                    prof = job.get("profile", "")
+                    user_id = job.get("user_id")
+                    on_complete_cb = job.get("on_complete_cb")
+                    self._current_task_title = f"Сканирование витрины: {prof}"
+                    scan_result = await asyncio.to_thread(self._execute_scan_only_sync, prof)
+                    if not scan_result.get("ok"):
+                        err_msg = scan_result.get("error") or "❌ Ошибка сканирования профиля."
+                        await self._send_report(chat_id, err_msg)
+                    elif on_complete_cb is not None:
+                        await on_complete_cb(chat_id, user_id, prof, scan_result)
+                    else:
+                        await self._send_report(
+                            chat_id,
+                            f"✅ Сканирование «{prof}» завершено: всего {scan_result.get('total_count', 0)}, "
+                            f"новых {scan_result.get('new_count', 0)}, pending {scan_result.get('pending_count', 0)}.",
+                        )
+
                 elif kind == "scan_and_transfer":
                     prof = job.get("profile", "")
                     limit = job.get("limit")
-                    if limit is not None:
+                    category_key = job.get("category_key")
+                    selected_item_ids = job.get("selected_item_ids")
+                    skip_scan = bool(job.get("skip_scan", False))
+                    if selected_item_ids is not None:
+                        limit_str = f"ручной выбор {len(selected_item_ids)} шт."
+                    elif limit is not None:
                         limit_str = str(limit)
                     else:
                         limit_str = "Все"
-                    self._current_task_title = f"Скан и перенос: {prof} (лимит: {limit_str})"
-                    report_text = await asyncio.to_thread(self._execute_scan_and_transfer_sync, prof, limit)
+                    if skip_scan:
+                        self._current_task_title = f"Перенос из базы: {prof} ({limit_str})"
+                    else:
+                        self._current_task_title = f"Скан и перенос: {prof} (лимит: {limit_str})"
+                    if category_key is None and selected_item_ids is None and not skip_scan:
+                        report_text = await asyncio.to_thread(self._execute_scan_and_transfer_sync, prof, limit)
+                    else:
+                        report_text = await asyncio.to_thread(
+                            self._execute_scan_and_transfer_sync,
+                            prof,
+                            limit,
+                            category_key,
+                            selected_item_ids,
+                            skip_scan,
+                        )
                     await self._send_report(chat_id, report_text)
 
             except asyncio.CancelledError:
@@ -827,14 +1200,122 @@ class TgWorkerManager:
                 browser.close()
             worker_lock.release()
 
-    def _execute_scan_and_transfer_sync(self, profile_name: str, limit: int | None) -> str:
+    def _execute_scan_only_sync(self, profile_name: str) -> dict:
+        """Выполняет только сканирование витрины донора и обновление локальной базы профиля."""
         username = self.profile_store._clean_username(profile_name)
-        if limit is not None:
+        base_title = f"Сканирование витрины: {username}"
+        worker_lock = InterProcessFileLock(self.lock_path)
+        browser = None
+
+        try:
+            if not self._acquire_chrome_lock_sync(worker_lock, base_title):
+                return {"ok": False, "error": "⏹️ Сканирование отменено (остановка бота)."}
+
+            browser = BrowserManager(
+                use_secondary_monitor=False,
+                hidden_mode=False,
+                headless=True,
+            )
+            if not browser.is_authorized():
+                return {
+                    "ok": False,
+                    "error": (
+                        "❌ Ошибка авторизации на Shafa.ua!\n"
+                        "Войдите в аккаунт через браузер в main.py и повторите попытку."
+                    ),
+                }
+
+            scanner = ProfileScanner()
+            self._current_task_title = f"Сканирование витрины донора '{username}'..."
+
+            def on_scan_step(count, _step):
+                self._current_task_title = f"Сканирование '{username}': найдено {count} шт."
+
+            scanned_items = scanner.scan_profile_items(
+                username,
+                driver=browser.driver,
+                progress_callback=on_scan_step,
+            )
+            new_cnt, total_cnt = self.profile_store.upsert_scanned_items(username, scanned_items)
+            stats = self.profile_store.get_stats(username)
+            return {
+                "ok": True,
+                "error": None,
+                "new_count": new_cnt,
+                "total_count": total_cnt,
+                "pending_count": stats.get("pending", 0),
+            }
+        finally:
+            if browser is not None:
+                browser.close()
+            worker_lock.release()
+
+    def _select_pending_preview(
+        self,
+        username: str,
+        limit: int | None,
+        category_key: str = None,
+        selected_item_ids: list[str] = None,
+    ) -> list[dict]:
+        """Возвращает pending-товары с учётом фильтров category_key / selected_item_ids / limit."""
+        if selected_item_ids is not None:
+            items = self.profile_store.get_pending_items_by_ids(username, selected_item_ids)
+            if limit and limit > 0:
+                return items[:limit]
+            return items
+        if category_key is not None and str(category_key).strip() != "" and str(category_key).strip() != "__all__":
+            return self.profile_store.get_pending_items_by_category(
+                username,
+                category_key=category_key,
+                limit=limit,
+            )
+        return self.profile_store.get_items_by_status(
+            username,
+            status="pending",
+            limit=limit,
+        )
+
+    def _execute_scan_and_transfer_sync(
+        self,
+        profile_name: str,
+        limit: int | None,
+        category_key: str = None,
+        selected_item_ids: list[str] = None,
+        skip_scan: bool = False,
+    ) -> str:
+        username = self.profile_store._clean_username(profile_name)
+        if selected_item_ids is not None:
+            limit_label = f"ручной выбор ({len(selected_item_ids)} шт.)"
+        elif limit is not None:
             limit_label = str(limit)
         else:
             limit_label = "Все"
 
-        base_title = f"Скан и перенос: {username} (лимит: {limit_label})"
+        if category_key and category_key != "__all__":
+            cat_label = format_category_label(category_key)
+        else:
+            cat_label = "Все категории"
+
+        if skip_scan:
+            base_title = f"Перенос из базы: {username} ({cat_label}, {limit_label})"
+        else:
+            base_title = f"Скан и перенос: {username} (лимит: {limit_label})"
+
+        if skip_scan:
+            pending_check = self._select_pending_preview(
+                username=username,
+                limit=limit,
+                category_key=category_key,
+                selected_item_ids=selected_item_ids,
+            )
+            if not pending_check:
+                stats_now = self.profile_store.get_stats(username)
+                return (
+                    f"ℹ️ В профиле «{username}» нет pending-товаров для выбранного фильтра ({cat_label}).\n"
+                    f"Всего в базе: {stats_now['total']} (pending: {stats_now['pending']}, "
+                    f"опубликовано: {stats_now['published']})."
+                )
+
         worker_lock = InterProcessFileLock(self.lock_path)
         browser = None
         parser = None
@@ -855,26 +1336,35 @@ class TgWorkerManager:
                     "Войдите в аккаунт через браузер в main.py и повторите попытку."
                 )
 
-            scanner = ProfileScanner()
-            self._current_task_title = f"Сканирование витрины донора '{username}'..."
+            new_cnt = 0
+            total_cnt = 0
+            if not skip_scan:
+                scanner = ProfileScanner()
+                self._current_task_title = f"Сканирование витрины донора '{username}'..."
 
-            def on_scan_step(count, _step):
-                self._current_task_title = f"Сканирование '{username}': найдено {count} шт."
+                def on_scan_step(count, _step):
+                    self._current_task_title = f"Сканирование '{username}': найдено {count} шт."
 
-            scanned_items = scanner.scan_profile_items(
-                username,
-                driver=browser.driver,
-                progress_callback=on_scan_step,
-            )
-            new_cnt, total_cnt = self.profile_store.upsert_scanned_items(username, scanned_items)
+                scanned_items = scanner.scan_profile_items(
+                    username,
+                    driver=browser.driver,
+                    progress_callback=on_scan_step,
+                )
+                new_cnt, total_cnt = self.profile_store.upsert_scanned_items(username, scanned_items)
 
-            pending_before = self.profile_store.get_items_by_status(
-                username,
-                status="pending",
+            pending_before = self._select_pending_preview(
+                username=username,
                 limit=limit,
+                category_key=category_key,
+                selected_item_ids=selected_item_ids,
             )
             if not pending_before:
                 stats_after_scan = self.profile_store.get_stats(username)
+                if skip_scan:
+                    return (
+                        f"ℹ️ В профиле «{username}» нет pending-товаров для переноса ({cat_label}).\n"
+                        f"Опубликовано: {stats_after_scan['published']}."
+                    )
                 return (
                     f"✅ Сканирование профиля «{username}» завершено.\n"
                     f"Всего в базе: {total_cnt} (новых: {new_cnt}).\n"
@@ -908,20 +1398,32 @@ class TgWorkerManager:
                 hidden_mode=False,
                 should_stop_fn=lambda: self._stopping,
                 on_item_start_fn=on_migration_item_start,
+                category_key=category_key,
+                selected_item_ids=selected_item_ids,
+                skip_scan=skip_scan,
             )
 
             stats_final = self.profile_store.get_stats(username)
             published_items = summary.get("published_items", [])
             failed_items = summary.get("failed_items", [])
 
-            header_lines = [
-                f"✅ Скан и перенос профиля «{username}» завершён (лимит: {limit_label}):",
-                f"• Сканирование: всего {total_cnt} шт. (новых добавлено: {new_cnt})",
-                f"• Перенесено успешно: {summary.get('success', 0)} шт.",
-                f"• Пропущено (дубли/продано): {summary.get('skipped', 0)} шт.",
-                f"• Ошибок: {summary.get('failed', 0)} шт.",
-                f"• Осталось в очереди pending профиля: {stats_final.get('pending', 0)} шт.",
-            ]
+            if skip_scan:
+                header_lines = [
+                    f"✅ Перенос профиля «{username}» завершён ({cat_label}, {limit_label}):",
+                    f"• Перенесено успешно: {summary.get('success', 0)} шт.",
+                    f"• Пропущено (дубли/продано): {summary.get('skipped', 0)} шт.",
+                    f"• Ошибок: {summary.get('failed', 0)} шт.",
+                    f"• Осталось в очереди pending профиля: {stats_final.get('pending', 0)} шт.",
+                ]
+            else:
+                header_lines = [
+                    f"✅ Скан и перенос профиля «{username}» завершён (лимит: {limit_label}):",
+                    f"• Сканирование: всего {total_cnt} шт. (новых добавлено: {new_cnt})",
+                    f"• Перенесено успешно: {summary.get('success', 0)} шт.",
+                    f"• Пропущено (дубли/продано): {summary.get('skipped', 0)} шт.",
+                    f"• Ошибок: {summary.get('failed', 0)} шт.",
+                    f"• Осталось в очереди pending профиля: {stats_final.get('pending', 0)} шт.",
+                ]
             footer_lines = []
             if summary.get("stopped"):
                 footer_lines.append("⚠️ Перенос был приостановлен (капча, потеря сессии или остановка бота).")
@@ -947,9 +1449,42 @@ def create_bot_router(
     worker: TgWorkerManager,
     debouncer: LinkDebounceCollector,
     power_controller: PowerSleepController,
+    scan_state: ScanSelectionState = None,
 ) -> Router:
     """Создаёт и настраивает Router со всеми командами, кнопками меню и приёмом ссылок."""
     router = Router()
+    if scan_state is not None:
+        state_store = scan_state
+    else:
+        state_store = ScanSelectionState()
+
+    def _resolve_user_id_from_message(message: Message) -> int:
+        if message.from_user is not None:
+            return int(message.from_user.id)
+        return int(message.chat.id)
+
+    def _resolve_user_id_from_callback(callback: CallbackQuery) -> int:
+        if callback.from_user is not None:
+            return int(callback.from_user.id)
+        if callback.message is not None and callback.message.chat is not None:
+            return int(callback.message.chat.id)
+        return 0
+
+    def _resolve_chat_id_from_callback(callback: CallbackQuery) -> int | None:
+        if callback.message is not None and callback.message.chat is not None:
+            return int(callback.message.chat.id)
+        if callback.from_user is not None:
+            return int(callback.from_user.id)
+        return None
+
+    def _build_profile_mode_text(profile_name: str) -> str:
+        stats = profile_store.get_stats(profile_name)
+        return (
+            f"👤 Профиль: {profile_name}\n"
+            f"В базе сейчас: всего {stats['total']} | ожидают (pending): {stats['pending']} | "
+            f"опубликовано: {stats['published']}\n\n"
+            "Выберите действие:"
+        )
 
     @router.message(Command("start", "menu"))
     async def handle_start(message: Message):
@@ -1020,14 +1555,30 @@ def create_bot_router(
             )
             return
 
-        kb = build_profiles_inline_keyboard(profiles, action_prefix="scan_prof", include_all=False)
+        user_id = _resolve_user_id_from_message(message)
+        session = state_store.get(user_id)
+        session["profiles"] = list(profiles)
+        session["profile"] = None
+        session["categories"] = []
+        session["cat_page"] = 0
+        session["manual_items"] = []
+        session["manual_page"] = 0
+        session["selected_ids"] = []
+
+        kb = build_scan_profiles_inline_keyboard(profiles)
         await message.answer(
             "🔄 Выберите профиль донора для сканирования и переноса:",
             reply_markup=kb,
         )
 
+    @router.callback_query(F.data == "noop")
+    async def handle_callback_noop(callback: CallbackQuery):
+        await callback.answer()
+
     @router.callback_query(F.data == "menu_cancel")
     async def handle_callback_cancel(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        state_store.clear(user_id)
         if callback.message is not None:
             try:
                 await callback.message.edit_text("✖️ Действие отменено.")
@@ -1038,11 +1589,16 @@ def create_bot_router(
     @router.callback_query(F.data == "scan_back")
     async def handle_callback_scan_back(callback: CallbackQuery):
         profiles = get_scannable_donor_profiles(profile_store)
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        session["profiles"] = list(profiles)
+        session["profile"] = None
+
         if callback.message is not None:
             if not profiles:
                 await callback.message.edit_text("⚠️ Профили доноров не найдены.")
             else:
-                kb = build_profiles_inline_keyboard(profiles, action_prefix="scan_prof", include_all=False)
+                kb = build_scan_profiles_inline_keyboard(profiles)
                 await callback.message.edit_text(
                     "🔄 Выберите профиль донора для сканирования и переноса:",
                     reply_markup=kb,
@@ -1068,12 +1624,7 @@ def create_bot_router(
         else:
             display_name = chosen_profile
 
-        chat_id = None
-        if callback.message is not None and callback.message.chat is not None:
-            chat_id = callback.message.chat.id
-        elif callback.from_user is not None:
-            chat_id = callback.from_user.id
-
+        chat_id = _resolve_chat_id_from_callback(callback)
         if chat_id is not None:
             await worker.enqueue_audit(chat_id=chat_id, profile_name=chosen_profile)
 
@@ -1083,80 +1634,437 @@ def create_bot_router(
             )
         await callback.answer("Задача добавлена")
 
-    @router.callback_query(F.data.startswith("scan_prof:"))
-    async def handle_callback_scan_profile(callback: CallbackQuery):
+    @router.callback_query(F.data.startswith("sp:"))
+    async def handle_callback_scan_profile_idx(callback: CallbackQuery):
         raw_data = callback.data or ""
         parts = raw_data.split(":", 1)
-        if len(parts) < 2 or not parts[1]:
+        if len(parts) < 2 or not parts[1].isdigit():
             await callback.answer("Некорректный профиль", show_alert=True)
             return
 
-        chosen_profile = parts[1]
+        prof_idx = int(parts[1])
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        profiles = session.get("profiles")
+        if not profiles:
+            profiles = get_scannable_donor_profiles(profile_store)
+            session["profiles"] = list(profiles)
+
+        if prof_idx < 0 or prof_idx >= len(profiles):
+            await callback.answer("Сессия устарела, откройте «Скан и перенос» заново", show_alert=True)
+            return
+
+        chosen_profile = profiles[prof_idx]
         saved_profiles = get_scannable_donor_profiles(profile_store)
         if chosen_profile not in saved_profiles:
             await callback.answer("Профиль не найден", show_alert=True)
             return
 
-        stats = profile_store.get_stats(chosen_profile)
-        kb = build_scan_limit_inline_keyboard(chosen_profile)
+        session["profile"] = chosen_profile
+        session["categories"] = []
+        session["cat_page"] = 0
+        session["category_key"] = None
+        session["category_label"] = "Все категории"
+        session["manual_items"] = []
+        session["manual_page"] = 0
+        session["selected_ids"] = []
+
+        kb = build_scan_mode_inline_keyboard()
         if callback.message is not None:
             await callback.message.edit_text(
-                f"👤 Профиль: {chosen_profile}\n"
-                f"В базе сейчас: всего {stats['total']} | ожидают (pending): {stats['pending']} | "
-                f"опубликовано: {stats['published']}\n\n"
-                "Выберите лимит товаров для публикации после сканирования:",
+                _build_profile_mode_text(chosen_profile),
                 reply_markup=kb,
             )
         await callback.answer()
 
-    @router.callback_query(F.data.startswith("scan_go:"))
-    async def handle_callback_scan_go(callback: CallbackQuery):
+    @router.callback_query(F.data == "sm:db")
+    async def handle_callback_mode_from_db(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        if not chosen_profile:
+            await callback.answer("Сессия устарела, выберите профиль заново", show_alert=True)
+            return
+
+        categories = profile_store.get_pending_categories_summary(chosen_profile)
+        session["categories"] = categories
+        session["cat_page"] = 0
+
+        text, kb = build_categories_menu(chosen_profile, categories, page=0)
+        if callback.message is not None:
+            await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer()
+
+    @router.callback_query(F.data == "sm:scan")
+    async def handle_callback_mode_rescan(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        chat_id = _resolve_chat_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        if not chosen_profile:
+            await callback.answer("Сессия устарела, выберите профиль заново", show_alert=True)
+            return
+
+        async def on_scan_finished(target_chat_id: int, target_user_id: int, prof: str, scan_res: dict):
+            user_sess = state_store.get(target_user_id)
+            user_sess["profile"] = prof
+            cats = profile_store.get_pending_categories_summary(prof)
+            user_sess["categories"] = cats
+            user_sess["cat_page"] = 0
+            note = (
+                f"✅ Сканирование «{prof}» завершено: "
+                f"всего {scan_res.get('total_count', 0)} шт. "
+                f"(новых: {scan_res.get('new_count', 0)}, pending: {scan_res.get('pending_count', 0)})."
+            )
+            cat_text, cat_kb = build_categories_menu(prof, cats, page=0, prefix_note=note)
+            try:
+                await worker.bot.send_message(
+                    chat_id=target_chat_id,
+                    text=cat_text,
+                    reply_markup=cat_kb,
+                    disable_web_page_preview=True,
+                )
+            except Exception as err:
+                logger.error(f"Не удалось отправить меню категорий после скана (chat_id={target_chat_id}): {err}")
+
+        if chat_id is not None:
+            await worker.enqueue_scan_only(
+                chat_id=chat_id,
+                user_id=user_id,
+                profile_name=chosen_profile,
+                on_complete_cb=on_scan_finished,
+            )
+
+        if callback.message is not None:
+            await callback.message.edit_text(
+                f"⏳ Сканирование витрины «{chosen_profile}» поставлено в очередь воркера.\n"
+                "Сразу после завершения откроется меню категорий."
+            )
+        await callback.answer("Сканирование запущено")
+
+    @router.callback_query(F.data == "sc:back")
+    async def handle_callback_categories_back(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        if not chosen_profile:
+            await callback.answer("Сессия устарела, выберите профиль заново", show_alert=True)
+            return
+
+        kb = build_scan_mode_inline_keyboard()
+        if callback.message is not None:
+            await callback.message.edit_text(
+                _build_profile_mode_text(chosen_profile),
+                reply_markup=kb,
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("scp:"))
+    async def handle_callback_categories_page(callback: CallbackQuery):
         raw_data = callback.data or ""
-        parts = raw_data.split(":")
-        if len(parts) != 3:
-            await callback.answer("Некорректные параметры", show_alert=True)
+        parts = raw_data.split(":", 1)
+        if len(parts) < 2 or not parts[1].isdigit():
+            await callback.answer()
             return
 
-        chosen_profile = parts[1]
-        raw_limit = parts[2]
-
-        saved_profiles = get_scannable_donor_profiles(profile_store)
-        if chosen_profile not in saved_profiles:
-            await callback.answer("Профиль не найден", show_alert=True)
+        page = int(parts[1])
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        if not chosen_profile:
+            await callback.answer("Сессия устарела, выберите профиль заново", show_alert=True)
             return
 
-        limit_val = None
-        limit_label = "Все"
-        if raw_limit == "5":
+        categories = session.get("categories")
+        if not categories:
+            categories = profile_store.get_pending_categories_summary(chosen_profile)
+            session["categories"] = categories
+
+        session["cat_page"] = page
+        text, kb = build_categories_menu(chosen_profile, categories, page=page)
+        if callback.message is not None:
+            await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer()
+
+    @router.callback_query(F.data == "sc:all")
+    async def handle_callback_category_all(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        if not chosen_profile:
+            await callback.answer("Сессия устарела, выберите профиль заново", show_alert=True)
+            return
+
+        all_pending = profile_store.get_pending_items_by_category(chosen_profile, category_key=None)
+        session["category_key"] = None
+        session["category_label"] = "Все категории"
+        session["category_count"] = len(all_pending)
+        session["manual_items"] = []
+        session["manual_page"] = 0
+        session["selected_ids"] = []
+
+        text, kb = build_category_volume_menu(chosen_profile, "Все категории", len(all_pending))
+        if callback.message is not None:
+            await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("sc:"))
+    async def handle_callback_category_idx(callback: CallbackQuery):
+        raw_data = callback.data or ""
+        parts = raw_data.split(":", 1)
+        if len(parts) < 2 or not parts[1].isdigit():
+            await callback.answer("Некорректная категория", show_alert=True)
+            return
+
+        cat_idx = int(parts[1])
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        categories = session.get("categories") or []
+        if not chosen_profile or cat_idx < 0 or cat_idx >= len(categories):
+            await callback.answer("Сессия устарела, откройте категории заново", show_alert=True)
+            return
+
+        chosen_cat = categories[cat_idx]
+        cat_key = chosen_cat.get("category_key")
+        cat_label = chosen_cat.get("category_label") or format_category_label(cat_key)
+        cat_items = profile_store.get_pending_items_by_category(chosen_profile, category_key=cat_key)
+
+        session["category_key"] = cat_key
+        session["category_label"] = cat_label
+        session["category_count"] = len(cat_items)
+        session["manual_items"] = []
+        session["manual_page"] = 0
+        session["selected_ids"] = []
+
+        text, kb = build_category_volume_menu(chosen_profile, cat_label, len(cat_items))
+        if callback.message is not None:
+            await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer()
+
+    @router.callback_query(F.data == "sv:back")
+    async def handle_callback_volume_back(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        if not chosen_profile:
+            await callback.answer("Сессия устарела, выберите профиль заново", show_alert=True)
+            return
+
+        categories = profile_store.get_pending_categories_summary(chosen_profile)
+        session["categories"] = categories
+        page = int(session.get("cat_page", 0))
+        text, kb = build_categories_menu(chosen_profile, categories, page=page)
+        if callback.message is not None:
+            await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer()
+
+    @router.callback_query(F.data == "sv:man")
+    async def handle_callback_volume_manual(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        if not chosen_profile:
+            await callback.answer("Сессия устарела, выберите профиль заново", show_alert=True)
+            return
+
+        cat_key = session.get("category_key")
+        cat_label = session.get("category_label") or "Все категории"
+        items = profile_store.get_pending_items_by_category(chosen_profile, category_key=cat_key)
+        session["manual_items"] = items
+        session["manual_page"] = 0
+        session["selected_ids"] = []
+
+        text, kb = build_manual_selection_menu(
+            profile_name=chosen_profile,
+            category_label=cat_label,
+            items=items,
+            selected_ids=[],
+            page=0,
+        )
+        if callback.message is not None:
+            await callback.message.edit_text(
+                text,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.in_(("sv:5", "sv:10", "sv:all")))
+    async def handle_callback_volume_run(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        chat_id = _resolve_chat_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        if not chosen_profile:
+            await callback.answer("Сессия устарела, выберите профиль заново", show_alert=True)
+            return
+
+        raw_data = callback.data or ""
+        if raw_data == "sv:5":
             limit_val = 5
-            limit_label = "5"
-        elif raw_limit == "10":
+            limit_label = "Первые 5"
+        elif raw_data == "sv:10":
             limit_val = 10
-            limit_label = "10"
-        elif raw_limit == "all":
-            limit_val = None
-            limit_label = "Все"
+            limit_label = "Первые 10"
         else:
-            await callback.answer("Некорректный лимит", show_alert=True)
-            return
+            limit_val = None
+            limit_label = "Все в категории"
 
-        chat_id = None
-        if callback.message is not None and callback.message.chat is not None:
-            chat_id = callback.message.chat.id
-        elif callback.from_user is not None:
-            chat_id = callback.from_user.id
+        cat_key = session.get("category_key")
+        cat_label = session.get("category_label") or "Все категории"
 
         if chat_id is not None:
             await worker.enqueue_scan_and_transfer(
                 chat_id=chat_id,
                 profile_name=chosen_profile,
                 limit=limit_val,
+                category_key=cat_key,
+                selected_item_ids=None,
+                skip_scan=True,
             )
 
         if callback.message is not None:
             await callback.message.edit_text(
-                f"⏳ Задача «Скан и перенос» (профиль: {chosen_profile}, лимит: {limit_label}) "
-                "поставлена в очередь воркера."
+                f"⏳ Задача переноса поставлена в очередь воркера:\n"
+                f"• Профиль: {chosen_profile}\n"
+                f"• Категория: {cat_label}\n"
+                f"• Объём: {limit_label} (из базы без повторного скана)"
+            )
+        await callback.answer("Задача добавлена")
+
+    @router.callback_query(F.data.startswith("mt:"))
+    async def handle_callback_manual_toggle(callback: CallbackQuery):
+        raw_data = callback.data or ""
+        parts = raw_data.split(":", 1)
+        if len(parts) < 2 or not parts[1].isdigit():
+            await callback.answer()
+            return
+
+        item_idx = int(parts[1])
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        items = session.get("manual_items") or []
+        if not chosen_profile or item_idx < 0 or item_idx >= len(items):
+            await callback.answer("Сессия устарела, откройте выбор заново", show_alert=True)
+            return
+
+        target_item_id = str(items[item_idx].get("item_id", "") or "")
+        selected_ids = list(session.get("selected_ids") or [])
+        if target_item_id in selected_ids:
+            new_selected = []
+            for sid in selected_ids:
+                if sid != target_item_id:
+                    new_selected.append(sid)
+            selected_ids = new_selected
+        else:
+            if target_item_id:
+                selected_ids.append(target_item_id)
+        session["selected_ids"] = selected_ids
+
+        cat_label = session.get("category_label") or "Все категории"
+        page = int(session.get("manual_page", 0))
+        text, kb = build_manual_selection_menu(
+            profile_name=chosen_profile,
+            category_label=cat_label,
+            items=items,
+            selected_ids=selected_ids,
+            page=page,
+        )
+        if callback.message is not None:
+            await callback.message.edit_text(
+                text,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("mp:"))
+    async def handle_callback_manual_page(callback: CallbackQuery):
+        raw_data = callback.data or ""
+        parts = raw_data.split(":", 1)
+        if len(parts) < 2 or not parts[1].isdigit():
+            await callback.answer()
+            return
+
+        page = int(parts[1])
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        items = session.get("manual_items") or []
+        if not chosen_profile or not items:
+            await callback.answer("Сессия устарела, откройте выбор заново", show_alert=True)
+            return
+
+        session["manual_page"] = page
+        cat_label = session.get("category_label") or "Все категории"
+        selected_ids = list(session.get("selected_ids") or [])
+        text, kb = build_manual_selection_menu(
+            profile_name=chosen_profile,
+            category_label=cat_label,
+            items=items,
+            selected_ids=selected_ids,
+            page=page,
+        )
+        if callback.message is not None:
+            await callback.message.edit_text(
+                text,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "mback")
+    async def handle_callback_manual_back(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        if not chosen_profile:
+            await callback.answer("Сессия устарела, выберите профиль заново", show_alert=True)
+            return
+
+        cat_label = session.get("category_label") or "Все категории"
+        cat_count = len(session.get("manual_items") or [])
+        text, kb = build_category_volume_menu(chosen_profile, cat_label, cat_count)
+        if callback.message is not None:
+            await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer()
+
+    @router.callback_query(F.data == "mgo")
+    async def handle_callback_manual_submit(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        chat_id = _resolve_chat_id_from_callback(callback)
+        session = state_store.get(user_id)
+        chosen_profile = session.get("profile")
+        selected_ids = list(session.get("selected_ids") or [])
+        if not chosen_profile:
+            await callback.answer("Сессия устарела, выберите профиль заново", show_alert=True)
+            return
+
+        if len(selected_ids) == 0:
+            await callback.answer("Выберите хотя бы один товар", show_alert=True)
+            return
+
+        cat_key = session.get("category_key")
+        cat_label = session.get("category_label") or "Все категории"
+
+        if chat_id is not None:
+            await worker.enqueue_scan_and_transfer(
+                chat_id=chat_id,
+                profile_name=chosen_profile,
+                limit=None,
+                category_key=cat_key,
+                selected_item_ids=selected_ids,
+                skip_scan=True,
+            )
+
+        if callback.message is not None:
+            await callback.message.edit_text(
+                f"⏳ Ручной перенос поставлен в очередь воркера:\n"
+                f"• Профиль: {chosen_profile}\n"
+                f"• Категория: {cat_label}\n"
+                f"• Выбрано товаров: {len(selected_ids)} шт. (из базы без повторного скана)"
             )
         await callback.answer("Задача добавлена")
 

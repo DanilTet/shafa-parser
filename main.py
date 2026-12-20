@@ -282,7 +282,7 @@ class ShafaApp(ctk.CTk):
         # 3. Настройки переноса и автосверки
         self.sync_settings_frame = ctk.CTkFrame(tab)
         self.sync_settings_frame.grid(row=2, column=0, padx=5, pady=5, sticky="ew")
-        self.sync_settings_frame.grid_columnconfigure((0, 1, 2), weight=1)
+        self.sync_settings_frame.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
         # Порция переноса
         self.batch_size_label = ctk.CTkLabel(self.sync_settings_frame, text="Размер порции:")
@@ -296,22 +296,35 @@ class ShafaApp(ctk.CTk):
         self.batch_size_combo.set("Все оставшиеся")
         self.batch_size_combo.grid(row=1, column=0, padx=10, pady=(0, 6), sticky="w")
 
+        # Выбор категории
+        self.sync_category_key_map = {"Все категории": None}
+        self.sync_category_label = ctk.CTkLabel(self.sync_settings_frame, text="Категория:")
+        self.sync_category_label.grid(row=0, column=1, padx=10, pady=(6, 2), sticky="w")
+
+        self.sync_category_menu = ctk.CTkOptionMenu(
+            self.sync_settings_frame,
+            values=["Все категории"],
+            width=220,
+        )
+        self.sync_category_menu.set("Все категории")
+        self.sync_category_menu.grid(row=1, column=1, padx=10, pady=(0, 6), sticky="w")
+
         # Кнопка автосверки
         self.reconcile_button = ctk.CTkButton(
             self.sync_settings_frame, text="✨ Сверить с моим аккаунтом",
             command=self.start_reconciliation,
             fg_color="#8e44ad", hover_color="#6c3483", text_color="white"
         )
-        self.reconcile_button.grid(row=1, column=1, padx=10, pady=(0, 6), sticky="w")
+        self.reconcile_button.grid(row=1, column=2, padx=10, pady=(0, 6), sticky="w")
 
         # Чекбоксы синхронизации
         self.sync_autopublish_var = ctk.BooleanVar(value=True)
         self.sync_autopublish_cb = ctk.CTkCheckBox(self.sync_settings_frame, text="Опубликовывать сразу", variable=self.sync_autopublish_var)
-        self.sync_autopublish_cb.grid(row=0, column=2, padx=10, pady=(6, 2), sticky="w")
+        self.sync_autopublish_cb.grid(row=0, column=3, padx=10, pady=(6, 2), sticky="w")
 
         self.sync_hidden_var = ctk.BooleanVar(value=False)
         self.sync_hidden_cb = ctk.CTkCheckBox(self.sync_settings_frame, text="Скрытый режим", variable=self.sync_hidden_var)
-        self.sync_hidden_cb.grid(row=1, column=2, padx=10, pady=(0, 6), sticky="w")
+        self.sync_hidden_cb.grid(row=1, column=3, padx=10, pady=(0, 6), sticky="w")
 
         # 4. Панель управления миграцией
         self.sync_control_frame = ctk.CTkFrame(tab)
@@ -657,6 +670,48 @@ class ShafaApp(ctk.CTk):
             self.sync_url_entry.delete(0, "end")
             self.sync_url_entry.insert(0, choice)
             self.update_profile_stats_display(choice)
+            self.refresh_sync_categories_dropdown(choice)
+
+    def get_selected_sync_category_key(self) -> str | None:
+        """Возвращает category_key для выбранного пункта выпадающего списка категорий (или None для 'Все категории')."""
+        selected_label = self.sync_category_menu.get()
+        return self.sync_category_key_map.get(selected_label, None)
+
+    def refresh_sync_categories_dropdown(self, username_or_url: str, preserve_selection: bool = False):
+        """Подгружает список категорий с pending-товарами из ProfileStore в выпадающий список CTkOptionMenu."""
+        prev_key = None
+        if preserve_selection:
+            prev_key = self.get_selected_sync_category_key()
+
+        username = ProfileScanner.extract_username(username_or_url)
+        summary = self.profile_store.get_pending_categories_summary(username)
+
+        total_pending = 0
+        for cat in summary:
+            total_pending += int(cat.get("count", 0))
+
+        if total_pending > 0:
+            all_label = f"Все категории (всего {total_pending})"
+        else:
+            all_label = "Все категории"
+
+        options = [all_label]
+        key_map = {all_label: None}
+        restored_label = all_label
+
+        for cat in summary:
+            cat_key = cat.get("category_key")
+            cat_label = str(cat.get("category_label", "Інше"))
+            cat_count = int(cat.get("count", 0))
+            option_text = f"{cat_label} ({cat_count} шт.)"
+            options.append(option_text)
+            key_map[option_text] = cat_key
+            if preserve_selection and prev_key is not None and cat_key == prev_key:
+                restored_label = option_text
+
+        self.sync_category_key_map = key_map
+        self.sync_category_menu.configure(values=options)
+        self.sync_category_menu.set(restored_label)
 
     def update_profile_stats_display(self, username_or_url: str):
         username = ProfileScanner.extract_username(username_or_url)
@@ -721,6 +776,7 @@ class ShafaApp(ctk.CTk):
             logger.info(f"✅ Сканирование завершено: {total_cnt} товаров найдено ({new_cnt} новых добавлено в очередь).")
 
             self.after(0, lambda u=username: self.update_profile_stats_display(u))
+            self.after(0, lambda u=username: self.refresh_sync_categories_dropdown(u))
             self.after(0, self.refresh_saved_profiles_dropdown)
             self.after(0, lambda: self.sync_status_label.configure(
                 text=f"✅ Сканирование '{username}' завершено: всего {total_cnt} шт. (новых {new_cnt} шт.)"
@@ -777,6 +833,7 @@ class ShafaApp(ctk.CTk):
 
             logger.info(f"✨ Автосверка завершена! Автоматически помечено как опубликованные: {matched} шт.")
             self.after(0, lambda u=username: self.update_profile_stats_display(u))
+            self.after(0, lambda u=username: self.refresh_sync_categories_dropdown(u, preserve_selection=True))
             self.after(0, lambda: self.sync_status_label.configure(
                 text=f"✨ Сверка завершена: распознано {matched} ранее выставленных товаров."
             ))
@@ -800,10 +857,23 @@ class ShafaApp(ctk.CTk):
             return
 
         username = ProfileScanner.extract_username(raw_input)
-        stats = self.profile_store.get_stats(username)
-        if stats["pending"] == 0:
-            messagebox.showinfo("Инфо", f"В профиле '{username}' нет товаров со статусом 'Ожидают переноса'!")
-            return
+        selected_category_key = self.get_selected_sync_category_key()
+        if selected_category_key is not None:
+            cat_pending = self.profile_store.get_pending_items_by_category(
+                username,
+                category_key=selected_category_key,
+            )
+            if len(cat_pending) == 0:
+                messagebox.showinfo(
+                    "Инфо",
+                    f"В профиле '{username}' нет товаров со статусом 'Ожидают переноса' в выбранной категории!",
+                )
+                return
+        else:
+            stats = self.profile_store.get_stats(username)
+            if stats["pending"] == 0:
+                messagebox.showinfo("Инфо", f"В профиле '{username}' нет товаров со статусом 'Ожидают переноса'!")
+                return
 
         # Парсим размер порции
         batch_choice = self.batch_size_combo.get()
@@ -828,13 +898,25 @@ class ShafaApp(ctk.CTk):
                 batch_limit,
                 self.sync_autopublish_var.get(),
                 self.secondary_monitor_var.get(),
-                self.sync_hidden_var.get()
+                self.sync_hidden_var.get(),
+                selected_category_key,
             ),
             daemon=True
         ).start()
 
-    def _run_migration_thread(self, username, batch_limit, autopublish_flag, use_secondary_flag, hidden_flag):
-        logger.info(f"=== ЗАПУСК МИГРАЦИИ ПРОФИЛЯ '{username}' ===")
+    def _run_migration_thread(
+        self,
+        username,
+        batch_limit,
+        autopublish_flag,
+        use_secondary_flag,
+        hidden_flag,
+        category_key=None,
+    ):
+        if category_key:
+            logger.info(f"=== ЗАПУСК МИГРАЦИИ ПРОФИЛЯ '{username}' (категория: {category_key}) ===")
+        else:
+            logger.info(f"=== ЗАПУСК МИГРАЦИИ ПРОФИЛЯ '{username}' ===")
         worker_lock = InterProcessFileLock(CHROME_WORKER_LOCK_PATH)
         prevent_sleep()
         prepare_image_folder(SAVE_FOLDER)
@@ -899,7 +981,10 @@ class ShafaApp(ctk.CTk):
                 on_batch_pause_fn=self.request_batch_pause_dialog,
                 on_item_start_fn=on_item_start,
                 on_progress_fn=on_progress,
+                category_key=category_key,
             )
+
+            self.after(0, lambda u=username: self.refresh_sync_categories_dropdown(u, preserve_selection=True))
 
             if summary.get("authorized", False):
                 succ = summary["success"]

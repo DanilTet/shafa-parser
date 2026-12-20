@@ -11,6 +11,12 @@ from src.config import (
     SAVE_PROFILE_RETRY_DELAY,
     SYNC_PROFILES_DIR,
 )
+from src.sync.category_utils import (
+    DEFAULT_CATEGORY_KEY,
+    ensure_entry_category,
+    format_category_label,
+    parse_category_from_url,
+)
 from src.sync.matching import (
     clean_item_title,
     find_best_item_match,
@@ -146,6 +152,11 @@ class ProfileStore:
             entry = existing_entry
             if donor_url:
                 entry["url"] = donor_url
+                cat_key, cat_label = parse_category_from_url(donor_url)
+                entry["category_key"] = cat_key
+                entry["category_label"] = cat_label
+            else:
+                ensure_entry_category(entry)
             if cleaned_title:
                 entry["title"] = cleaned_title
             if price is not None and str(price).strip() != "":
@@ -161,11 +172,14 @@ class ProfileStore:
                 price_str = str(price).strip()
             else:
                 price_str = ""
+            cat_key, cat_label = parse_category_from_url(donor_url)
             entry = {
                 "item_id": key_id,
                 "url": donor_url,
                 "title": cleaned_title,
                 "price": price_str,
+                "category_key": cat_key,
+                "category_label": cat_label,
                 "status": "published",
                 "donor_state": "active",
                 "my_item_url": my_item_url,
@@ -305,9 +319,20 @@ class ProfileStore:
         return items_map, donor_hash_cache
 
     def load_profile(self, username_or_url: str) -> dict[str, dict]:
-        """Загружает базу товаров для указанного профиля."""
+        """Загружает базу товаров для указанного профиля и автоматически заполняет категории (backfill)."""
         raw_data = self._load_raw_profile_json(username_or_url)
-        items_map, _donor_cache = self._split_raw_profile_data(raw_data)
+        items_map, donor_cache = self._split_raw_profile_data(raw_data)
+
+        backfilled = False
+        for entry in items_map.values():
+            if ensure_entry_category(entry):
+                backfilled = True
+
+        if backfilled and len(items_map) > 0:
+            filepath = self.get_profile_path(username_or_url)
+            if os.path.exists(filepath):
+                self.save_profile(username_or_url, items_map, donor_hash_cache=donor_cache)
+
         return items_map
 
     def _fallback_title_from_url(self, url: str) -> str:
@@ -430,7 +455,11 @@ class ProfileStore:
                 if matched_old_id:
                     relinked_entry = profile_data.pop(matched_old_id)
                     relinked_entry["item_id"] = item_id
-                    relinked_entry["url"] = item.get("url", relinked_entry.get("url", ""))
+                    relinked_url = item.get("url", relinked_entry.get("url", ""))
+                    relinked_entry["url"] = relinked_url
+                    relinked_cat_key, relinked_cat_label = parse_category_from_url(relinked_url)
+                    relinked_entry["category_key"] = relinked_cat_key
+                    relinked_entry["category_label"] = relinked_cat_label
                     candidate_title = clean_item_title(item.get("title", ""))
                     if candidate_title:
                         relinked_entry["title"] = candidate_title
@@ -454,11 +483,16 @@ class ProfileStore:
                     else:
                         final_title = self._fallback_title_from_url(item.get("url", ""))
 
+                    item_url = item.get("url", "")
+                    cat_key, cat_label = parse_category_from_url(item_url)
+
                     profile_data[item_id] = {
                         "item_id": item_id,
-                        "url": item.get("url", ""),
+                        "url": item_url,
                         "title": final_title,
                         "price": str(item.get("price", "")),
+                        "category_key": cat_key,
+                        "category_label": cat_label,
                         "status": "pending",
                         "donor_state": "active",
                         "my_item_url": None,
@@ -472,6 +506,11 @@ class ProfileStore:
                 new_url = item.get("url")
                 if new_url:
                     profile_data[item_id]["url"] = new_url
+                    upd_cat_key, upd_cat_label = parse_category_from_url(new_url)
+                    profile_data[item_id]["category_key"] = upd_cat_key
+                    profile_data[item_id]["category_label"] = upd_cat_label
+                else:
+                    ensure_entry_category(profile_data[item_id])
 
                 new_title = item.get("title", "")
                 if is_valid_item_title(new_title):
@@ -680,7 +719,11 @@ class ProfileStore:
 
             entry = profile_data.pop(old_id)
             entry["item_id"] = new_id
-            entry["url"] = new_item_data.get("url", entry.get("url", ""))
+            relinked_url = new_item_data.get("url", entry.get("url", ""))
+            entry["url"] = relinked_url
+            cat_key, cat_label = parse_category_from_url(relinked_url)
+            entry["category_key"] = cat_key
+            entry["category_label"] = cat_label
 
             new_title = clean_item_title(new_item_data.get("title", ""))
             if new_title:
@@ -723,6 +766,107 @@ class ProfileStore:
         if limit and limit > 0:
             return items[:limit]
         return items
+
+    def get_pending_categories_summary(self, username_or_url: str) -> list[dict]:
+        """
+        Возвращает сводку категорий с количеством pending-товаров (> 0),
+        отсортированную по убыванию количества (при равенстве — по названию).
+        """
+        username = self._clean_username(username_or_url)
+        profile_data = self.load_profile(username)
+
+        counts = {}
+        labels = {}
+        for item in profile_data.values():
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") != "pending":
+                continue
+            cat_key = item.get("category_key")
+            if not cat_key:
+                cat_key = DEFAULT_CATEGORY_KEY
+            cat_label = item.get("category_label")
+            if not cat_label:
+                cat_label = format_category_label(cat_key)
+
+            if cat_key in counts:
+                counts[cat_key] += 1
+            else:
+                counts[cat_key] = 1
+                labels[cat_key] = cat_label
+
+        summary = []
+        for cat_key, cnt in counts.items():
+            if cnt > 0:
+                summary.append({
+                    "category_key": cat_key,
+                    "category_label": labels[cat_key],
+                    "count": cnt,
+                })
+
+        summary.sort(key=lambda rec: (-rec["count"], rec["category_label"]))
+        return summary
+
+    def get_pending_items_by_category(
+        self,
+        username_or_url: str,
+        category_key: str = None,
+        limit: int = None,
+    ) -> list[dict]:
+        """Возвращает список pending-товаров профиля для указанной category_key (или всех категорий)."""
+        username = self._clean_username(username_or_url)
+        profile_data = self.load_profile(username)
+
+        filter_by_cat = False
+        target_key = None
+        if category_key is not None:
+            cleaned_key = str(category_key).strip().lower()
+            if cleaned_key and cleaned_key != "__all__":
+                filter_by_cat = True
+                target_key = cleaned_key
+
+        items = []
+        for item in profile_data.values():
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") != "pending":
+                continue
+            if filter_by_cat:
+                item_cat = str(item.get("category_key", "") or "").strip().lower()
+                if item_cat != target_key:
+                    continue
+            items.append(item)
+
+        if limit and limit > 0:
+            return items[:limit]
+        return items
+
+    def get_pending_items_by_ids(
+        self,
+        username_or_url: str,
+        item_ids: list[str],
+    ) -> list[dict]:
+        """Возвращает pending-товары профиля строго по переданному списку item_id (в порядке списка)."""
+        if not item_ids:
+            return []
+
+        username = self._clean_username(username_or_url)
+        profile_data = self.load_profile(username)
+
+        seen_ids = set()
+        result = []
+        for raw_id in item_ids:
+            if raw_id is None:
+                continue
+            str_id = str(raw_id).strip()
+            if not str_id or str_id in seen_ids:
+                continue
+            seen_ids.add(str_id)
+            entry = profile_data.get(str_id)
+            if isinstance(entry, dict) and entry.get("status") == "pending":
+                result.append(entry)
+
+        return result
 
     def get_stats(self, username_or_url: str) -> dict:
         """Возвращает статистику по статусам товаров в профиле."""

@@ -7,6 +7,8 @@ import src.sync.profile_store as profile_store_module
 from src.browser.manager import BrowserManager
 from src.config import TG_DEBOUNCE_SECONDS
 from src.models import Product
+from src.sync.category_utils import format_category_label, parse_category_from_url
+from src.sync.pipeline_runner import PipelineRunner
 from src.sync.profile_store import ProfileStore
 from src.utils.display_utils import (
     ES_CONTINUOUS,
@@ -16,12 +18,20 @@ from src.utils.display_utils import (
 from src.utils.lock_utils import InterProcessFileLock
 from src.utils.state_manager import load_state
 from tg_bot import (
+    BTN_SCAN_AND_TRANSFER,
     TG_MANUAL_PROFILE_NAME,
     AllowedUsersMiddleware,
     LinkDebounceCollector,
+    ScanSelectionState,
     TgQueueStore,
     TgWorkerManager,
+    build_categories_menu,
+    build_category_volume_menu,
+    build_manual_selection_menu,
     build_publication_report,
+    build_scan_mode_inline_keyboard,
+    build_scan_profiles_inline_keyboard,
+    create_bot_router,
     extract_donor_username_from_html,
     extract_shafa_urls_from_message,
     extract_shafa_urls_from_text,
@@ -767,3 +777,426 @@ def test_tg_manual_excluded_from_scan_list_and_audited_by_direct_url(tmp_path, m
     assert len(active_sold) == 1
     assert active_sold[0]["my_item_url"] == "https://shafa.ua/uk/men/9600222-kurtka-nike"
     assert store.load_profile(TG_MANUAL_PROFILE_NAME)["600222"]["donor_state"] == "sold_or_deleted"
+
+
+# =============================================================================
+# 6. Извлечение категорий из URL, backfill старых JSON, фильтрация и UI-навигация
+# =============================================================================
+
+
+def test_parse_category_from_url_known_and_fallback_slugs():
+    key1, label1 = parse_category_from_url(
+        "https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/217094977-kurtka-zara"
+    )
+    assert key1 == "women/verhnyaya-odezhda"
+    assert label1 == "Жін: Верхній одяг"
+
+    key2, label2 = parse_category_from_url("https://shafa.ua/men/rubashki/123456-sorochka-polo")
+    assert key2 == "men/rubashki"
+    assert label2 == "Чол: Сорочки"
+
+    key3, label3 = parse_category_from_url("https://shafa.ua/ru/women/kofty/999111-sviter-hm")
+    assert key3 == "women/kofty"
+    assert label3 == "Жін: Светри/Кофти"
+
+    key4, label4 = parse_category_from_url("https://shafa.ua/uk/women/dzhinsy/888222-levis-501")
+    assert key4 == "women/dzhinsy"
+    assert label4 == "Жін: Джинси/Штани"
+
+    key5, label5 = parse_category_from_url("https://shafa.ua/uk/women/vintage-corsets/777333-corset")
+    assert key5 == "women/vintage-corsets"
+    assert label5 == "Жін: Vintage corsets"
+
+    key6, label6 = parse_category_from_url("https://shafa.ua/uk/p/555444")
+    assert key6 == "other"
+    assert label6 == "Інше"
+
+    key7, label7 = parse_category_from_url("")
+    assert key7 == "other"
+    assert label7 == "Інше"
+    assert format_category_label("men/verhnyaya-odezhda") == "Чол: Верхній одяг"
+
+
+def test_profile_store_backfills_old_json_and_returns_category_summaries(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir()
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+
+    # Пишем старый JSON без category_key / category_label
+    legacy_file = profiles_dir / "legacy_seller.json"
+    legacy_payload = {
+        "101": {
+            "item_id": "101",
+            "url": "https://shafa.ua/uk/women/verhnyaya-odezhda/kurtki/101-kurtka-1",
+            "title": "Куртка 1",
+            "price": "900",
+            "status": "pending",
+            "donor_state": "active",
+        },
+        "102": {
+            "item_id": "102",
+            "url": "https://shafa.ua/uk/women/verhnyaya-odezhda/palto/102-palto-2",
+            "title": "Пальто 2",
+            "price": "1500",
+            "status": "pending",
+            "donor_state": "active",
+        },
+        "103": {
+            "item_id": "103",
+            "url": "https://shafa.ua/uk/men/rubashki/103-sorochka-3",
+            "title": "Сорочка 3",
+            "price": "400",
+            "status": "pending",
+            "donor_state": "active",
+        },
+        "104": {
+            "item_id": "104",
+            "url": "https://shafa.ua/uk/women/platya/104-suknya-published",
+            "title": "Сукня вже опублікована",
+            "price": "700",
+            "status": "published",
+            "donor_state": "active",
+        },
+    }
+    with open(legacy_file, "w", encoding="utf-8") as f:
+        json.dump(legacy_payload, f, ensure_ascii=False, indent=2)
+
+    store = ProfileStore()
+    loaded = store.load_profile("legacy_seller")
+
+    assert loaded["101"]["category_key"] == "women/verhnyaya-odezhda"
+    assert loaded["101"]["category_label"] == "Жін: Верхній одяг"
+    assert loaded["103"]["category_key"] == "men/rubashki"
+    assert loaded["103"]["category_label"] == "Чол: Сорочки"
+    assert loaded["104"]["category_key"] == "women/platya"
+
+    # Проверяем, что backfill сохранился на диск
+    with open(legacy_file, "r", encoding="utf-8") as f:
+        persisted = json.load(f)
+    assert persisted["101"]["category_key"] == "women/verhnyaya-odezhda"
+    assert persisted["103"]["category_label"] == "Чол: Сорочки"
+
+    # Сводка категорий: отсортирована по убыванию pending, published исключены
+    summary = store.get_pending_categories_summary("legacy_seller")
+    assert len(summary) == 2
+    assert summary[0] == {
+        "category_key": "women/verhnyaya-odezhda",
+        "category_label": "Жін: Верхній одяг",
+        "count": 2,
+    }
+    assert summary[1] == {
+        "category_key": "men/rubashki",
+        "category_label": "Чол: Сорочки",
+        "count": 1,
+    }
+
+    # Выборка по category_key с limit
+    outerwear_one = store.get_pending_items_by_category(
+        "legacy_seller",
+        category_key="women/verhnyaya-odezhda",
+        limit=1,
+    )
+    assert len(outerwear_one) == 1
+    assert outerwear_one[0]["item_id"] == "101"
+
+    # Выборка строго по selected_item_ids (в порядке списка, игнорируя published)
+    by_ids = store.get_pending_items_by_ids("legacy_seller", ["103", "104", "102", "999"])
+    returned_ids = []
+    for rec in by_ids:
+        returned_ids.append(rec["item_id"])
+    assert returned_ids == ["103", "102"]
+
+
+def test_pipeline_runner_filters_by_category_key_and_selected_item_ids(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir()
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+
+    store = ProfileStore()
+    store.upsert_scanned_items(
+        "donor_cat",
+        [
+            {
+                "item_id": "201",
+                "url": "https://shafa.ua/uk/women/verhnyaya-odezhda/201-kurtka-a",
+                "title": "Куртка A",
+                "price": "800",
+            },
+            {
+                "item_id": "202",
+                "url": "https://shafa.ua/uk/women/verhnyaya-odezhda/202-kurtka-b",
+                "title": "Куртка B",
+                "price": "850",
+            },
+            {
+                "item_id": "203",
+                "url": "https://shafa.ua/uk/men/rubashki/203-sorochka-c",
+                "title": "Сорочка C",
+                "price": "450",
+            },
+            {
+                "item_id": "204",
+                "url": "https://shafa.ua/uk/women/platya/204-suknya-d",
+                "title": "Сукня D",
+                "price": "600",
+            },
+        ],
+    )
+
+    mock_browser = MagicMock()
+    mock_browser.is_authorized.return_value = True
+    mock_browser.driver = MagicMock()
+    mock_browser.driver.current_url = "https://shafa.ua/uk/new"
+    mock_browser.driver.title = "Shafa"
+    mock_browser.driver.find_elements.return_value = []
+
+    parsed_urls = []
+
+    def fake_parse(url, fallback_driver=None):
+        parsed_urls.append(url)
+        return Product(
+            title="Товар " + url.split("/")[-1],
+            price="500",
+            description="Опис",
+            condition="Новий",
+            brand="Zara",
+            original_url=url,
+            downloaded_images=["img.jpg"],
+        )
+
+    mock_parser = MagicMock()
+    mock_parser.parse_item.side_effect = fake_parse
+
+    publish_counter = {"n": 0}
+
+    def fake_publish(product, images, deactivate_original=False, auto_publish=False):
+        publish_counter["n"] += 1
+        return f"https://shafa.ua/uk/women/{9000 + publish_counter['n']}-created"
+
+    mock_poster = MagicMock()
+    mock_poster.publish.side_effect = fake_publish
+
+    runner = PipelineRunner(
+        browser=mock_browser,
+        poster=mock_poster,
+        parser=mock_parser,
+        profile_store=store,
+        prepare_images_fn=lambda imgs, folder: ["crop.jpg"],
+        pause_min=0.0,
+        pause_max=0.0,
+    )
+
+    # 1. Фильтр по category_key с batch_limit=1 -> перенесётся только 201
+    res_cat = runner.run_profile_migration(
+        username="donor_cat",
+        batch_limit=1,
+        auto_publish=True,
+        category_key="women/verhnyaya-odezhda",
+        skip_scan=True,
+    )
+    assert res_cat["success"] == 1
+    assert parsed_urls == ["https://shafa.ua/uk/women/verhnyaya-odezhda/201-kurtka-a"]
+
+    # 2. Фильтр строго по selected_item_ids=["204", "202"]
+    parsed_urls.clear()
+    res_sel = runner.run_profile_migration(
+        username="donor_cat",
+        auto_publish=True,
+        selected_item_ids=["204", "202"],
+        skip_scan=True,
+    )
+    assert res_sel["success"] == 2
+    assert parsed_urls == [
+        "https://shafa.ua/uk/women/platya/204-suknya-d",
+        "https://shafa.ua/uk/women/verhnyaya-odezhda/202-kurtka-b",
+    ]
+
+    # Товар 203 остался pending
+    final_data = store.load_profile("donor_cat")
+    assert final_data["201"]["status"] == "published"
+    assert final_data["202"]["status"] == "published"
+    assert final_data["204"]["status"] == "published"
+    assert final_data["203"]["status"] == "pending"
+
+
+def test_callback_data_lengths_pagination_and_manual_selection_flow(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir()
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+
+    store = ProfileStore()
+    long_profile = "very_long_donor_shop_username_exceeding_forty_chars_12345"
+    scanned = []
+    # 10 разных категорий для проверки пагинации по 8 категорий на страницу
+    cat_slugs = [
+        "verhnyaya-odezhda",
+        "kofty",
+        "platya",
+        "yubki",
+        "dzhinsy",
+        "rubashki",
+        "shorty",
+        "kostyumy",
+        "sumki",
+        "aksessuary",
+    ]
+    item_seq = 1000
+    for c_idx, slug in enumerate(cat_slugs):
+        # В первой категории создадим 8 товаров для проверки ручного выбора (по 6 на страницу)
+        if c_idx == 0:
+            items_in_cat = 8
+        else:
+            items_in_cat = 1
+        for k in range(items_in_cat):
+            item_seq += 1
+            scanned.append({
+                "item_id": str(item_seq),
+                "url": f"https://shafa.ua/uk/women/{slug}/{item_seq}-tovar-{k}",
+                "title": f"Очень длинное название вещи номер {k} бренда Zara для проверки обрезки",
+                "price": str(500 + k * 50),
+            })
+
+    store.upsert_scanned_items(long_profile, scanned)
+
+    # Проверяем длину всех callback_data (< 64 байт) во всех билдерах меню
+    def assert_all_callbacks_short(markup):
+        for row in markup.inline_keyboard:
+            for btn in row:
+                assert btn.callback_data is not None
+                assert len(btn.callback_data.encode("utf-8")) < 64
+
+    prof_kb = build_scan_profiles_inline_keyboard([long_profile])
+    assert_all_callbacks_short(prof_kb)
+
+    mode_kb = build_scan_mode_inline_keyboard()
+    assert_all_callbacks_short(mode_kb)
+
+    cats = store.get_pending_categories_summary(long_profile)
+    assert len(cats) == 10
+
+    cat_text_p0, cat_kb_p0 = build_categories_menu(long_profile, cats, page=0)
+    assert_all_callbacks_short(cat_kb_p0)
+    assert cat_kb_p0.inline_keyboard[0][0].text == "Все категории (всего 17)"
+    # 1 (Все категории) + 8 (категорий) + 1 (пагинация) + 1 (назад/отмена) = 11 строк
+    assert len(cat_kb_p0.inline_keyboard) == 11
+    assert "Жін: Верхній одяг (8 шт.)" == cat_kb_p0.inline_keyboard[1][0].text
+
+    _cat_text_p1, cat_kb_p1 = build_categories_menu(long_profile, cats, page=1)
+    assert_all_callbacks_short(cat_kb_p1)
+    # 1 (Все категории) + 2 (оставшиеся категории) + 1 (пагинация) + 1 (назад/отмена) = 5 строк
+    assert len(cat_kb_p1.inline_keyboard) == 5
+
+    _vol_text, vol_kb = build_category_volume_menu(long_profile, "Жін: Верхній одяг", 8)
+    assert_all_callbacks_short(vol_kb)
+
+    outerwear_items = store.get_pending_items_by_category(long_profile, "women/verhnyaya-odezhda")
+    man_text_p0, man_kb_p0 = build_manual_selection_menu(
+        long_profile,
+        "Жін: Верхній одяг",
+        outerwear_items,
+        selected_ids=["1001"],
+        page=0,
+    )
+    assert_all_callbacks_short(man_kb_p0)
+    assert "https://shafa.ua/uk/women/verhnyaya-odezhda/1001-tovar-0" in man_text_p0
+    assert man_kb_p0.inline_keyboard[0][0].text.startswith("✅ ")
+    assert man_kb_p0.inline_keyboard[1][0].text.startswith("⬜ ")
+    assert "500 грн" in man_kb_p0.inline_keyboard[0][0].text
+    # 6 товаров + 1 пагинация + 1 "Выставить выбранные" + 1 "Назад/Отмена" = 9 строк
+    assert len(man_kb_p0.inline_keyboard) == 9
+    assert man_kb_p0.inline_keyboard[7][0].text == "🚀 Выставить выбранные (1)"
+
+    # Прогоняем полный callback-сценарий через Router
+    async def run_callback_flow():
+        queue_store = TgQueueStore(str(tmp_path / "tg_queue.json"))
+        worker = MagicMock()
+        worker.enqueue_scan_and_transfer = AsyncMock()
+        worker.enqueue_scan_only = AsyncMock()
+        worker.bot = MagicMock()
+        worker.bot.send_message = AsyncMock()
+        debouncer = MagicMock()
+        power = MagicMock()
+        scan_state = ScanSelectionState()
+
+        router = create_bot_router(
+            queue_store=queue_store,
+            profile_store=store,
+            worker=worker,
+            debouncer=debouncer,
+            power_controller=power,
+            scan_state=scan_state,
+        )
+
+        # Вспомогательный поиск и вызов обработчика в router
+        async def dispatch_message(text_val: str):
+            msg = SimpleNamespace(
+                text=text_val,
+                chat=SimpleNamespace(id=777),
+                from_user=SimpleNamespace(id=555),
+                answer=AsyncMock(),
+            )
+            for h in router.message.handlers:
+                passed, data = await h.check(msg, bot=worker.bot)
+                if passed:
+                    await h.call(msg, **data)
+                    return msg
+            raise AssertionError(f"Handler not found for message {text_val}")
+
+        async def dispatch_callback(cb_data: str):
+            edit_mock = AsyncMock()
+            answer_mock = AsyncMock()
+            cb = SimpleNamespace(
+                data=cb_data,
+                from_user=SimpleNamespace(id=555),
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=777),
+                    edit_text=edit_mock,
+                ),
+                answer=answer_mock,
+            )
+            for h in router.callback_query.handlers:
+                passed, data = await h.check(cb, bot=worker.bot)
+                if passed:
+                    await h.call(cb, **data)
+                    return cb
+            raise AssertionError(f"Handler not found for callback {cb_data}")
+
+        # 1. Нажатие «Скан и перенос» -> выбор профиля sp:0
+        msg1 = await dispatch_message(BTN_SCAN_AND_TRANSFER)
+        assert msg1.answer.await_count == 1
+        await dispatch_callback("sp:0")
+        assert scan_state.get(555)["profile"] == long_profile
+
+        # 2. Нажатие «Категории из базы» -> пагинация scp:1 -> возврат scp:0 -> выбор категории sc:0
+        await dispatch_callback("sm:db")
+        assert len(scan_state.get(555)["categories"]) == 10
+        await dispatch_callback("scp:1")
+        assert scan_state.get(555)["cat_page"] == 1
+        await dispatch_callback("scp:0")
+        await dispatch_callback("sc:0")
+        assert scan_state.get(555)["category_key"] == "women/verhnyaya-odezhda"
+
+        # 3. Переход в ручной выбор -> клик по 1-му товару (mt:0), переход на стр. 2 (mp:1), клик по 7-му (mt:6)
+        await dispatch_callback("sv:man")
+        await dispatch_callback("mt:0")
+        await dispatch_callback("mp:1")
+        await dispatch_callback("mt:6")
+        assert scan_state.get(555)["selected_ids"] == ["1001", "1007"]
+
+        # 4. Запуск публикации выбранных (mgo)
+        await dispatch_callback("mgo")
+        worker.enqueue_scan_and_transfer.assert_awaited_once_with(
+            chat_id=777,
+            profile_name=long_profile,
+            limit=None,
+            category_key="women/verhnyaya-odezhda",
+            selected_item_ids=["1001", "1007"],
+            skip_scan=True,
+        )
+
+        # 5. Проверяем режим «Обновить скан и выбрать категорию» (sm:scan)
+        await dispatch_callback("sm:scan")
+        assert worker.enqueue_scan_only.await_count == 1
+
+    asyncio.run(run_callback_flow())
+

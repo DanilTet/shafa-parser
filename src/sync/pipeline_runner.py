@@ -936,16 +936,41 @@ class PipelineRunner:
         on_batch_pause_fn=None,
         on_item_start_fn=None,
         on_progress_fn=None,
+        category_key: str = None,
+        selected_item_ids: list[str] = None,
+        skip_scan: bool = False,
     ) -> dict:
         """
         Запускает единый конвейер для миграции очереди товаров профиля донора (Вкладка 2).
         Деактивация оригинала жестко отключена (deactivate_original=False).
+        Поддерживает фильтрацию по category_key, строгому списку selected_item_ids и режим skip_scan.
         """
-        pending_items = self.profile_store.get_items_by_status(
-            username,
-            status="pending",
-            limit=batch_limit,
-        )
+        if skip_scan:
+            logger.info(f"📂 Перенос профиля '{username}' из сохранённой базы без повторного сканирования.")
+
+        if selected_item_ids is not None:
+            pending_items = self.profile_store.get_pending_items_by_ids(
+                username,
+                item_ids=selected_item_ids,
+            )
+            if batch_limit and batch_limit > 0:
+                pending_items = pending_items[:batch_limit]
+        elif (
+            category_key is not None
+            and str(category_key).strip() != ""
+            and str(category_key).strip() != "__all__"
+        ):
+            pending_items = self.profile_store.get_pending_items_by_category(
+                username,
+                category_key=category_key,
+                limit=batch_limit,
+            )
+        else:
+            pending_items = self.profile_store.get_items_by_status(
+                username,
+                status="pending",
+                limit=batch_limit,
+            )
         total_items = len(pending_items)
 
         profile_data = self.profile_store.load_profile(username)
