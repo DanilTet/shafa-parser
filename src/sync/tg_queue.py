@@ -30,6 +30,266 @@ ACTIVE_OR_DONE_QUEUE_STATUSES = (
     "skipped",
 )
 
+TG_MANUAL_PROFILE_NAME = "tg_manual"
+
+UNAVAILABLE_APOLLO_STATUSES = (
+    "sold",
+    "deleted",
+    "deactivated",
+    "inactive",
+    "archived",
+    "removed",
+    "unavailable",
+    "not_available",
+    "blocked",
+)
+
+
+def format_short_title(
+    raw_title: str | None,
+    fallback_url: str = "",
+    max_chars: int = 50,
+) -> str:
+    """
+    Форматирует название товара для отчёта в Telegram (до ~50 символов).
+    Если заголовок пустой или совпадает со ссылкой — извлекает читаемое имя из слага URL.
+    """
+    cleaned = ""
+    if raw_title is not None:
+        cleaned = re.sub(r"\s+", " ", str(raw_title)).strip()
+
+    if cleaned and fallback_url and cleaned.lower() == str(fallback_url).strip().lower():
+        cleaned = ""
+    elif cleaned.lower().startswith("http://") or cleaned.lower().startswith("https://"):
+        cleaned = ""
+
+    if not cleaned and fallback_url:
+        slug_match = re.search(r"/\d+-([a-zA-Z0-9_-]+)", str(fallback_url))
+        if slug_match:
+            cleaned = slug_match.group(1).replace("-", " ").strip().capitalize()
+
+    if not cleaned:
+        cleaned = "Товар"
+
+    if max_chars > 1 and len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars - 1].rstrip() + "…"
+
+    return cleaned
+
+
+def format_published_item_line(item: dict, max_title_chars: int = 50) -> str:
+    """
+    Форматирует строку успешно опубликованного товара:
+    • Название (до ~50 символов) — https://shafa.ua/...
+    """
+    raw_title = item.get("title")
+    donor_url = str(item.get("donor_url", "") or "")
+    my_url = str(item.get("my_item_url", "") or "").strip()
+
+    fallback_for_title = my_url
+    if not fallback_for_title:
+        fallback_for_title = donor_url
+
+    short_title = format_short_title(
+        raw_title,
+        fallback_url=fallback_for_title,
+        max_chars=max_title_chars,
+    )
+    return f"• {short_title} — {my_url}"
+
+
+def summarize_error_reason(raw_error: str | None, max_chars: int = 140) -> str:
+    """
+    Извлекает короткую и понятную причину ошибки без многострочного Stacktrace Selenium.
+    """
+    if raw_error is None:
+        return "Неизвестная ошибка"
+
+    text = str(raw_error).strip()
+    if not text:
+        return "Неизвестная ошибка"
+
+    before_trace = text.split("Stacktrace:", 1)[0]
+    first_meaningful = ""
+    for raw_line in before_trace.splitlines():
+        candidate = raw_line.strip()
+        if not candidate:
+            continue
+        if candidate.lower().startswith("message:"):
+            candidate = candidate[len("message:"):].strip()
+        if candidate:
+            first_meaningful = candidate
+            break
+
+    if not first_meaningful:
+        first_meaningful = "Таймаут или сбой взаимодействия с элементом страницы"
+
+    compact = re.sub(r"\s+", " ", first_meaningful).strip()
+    if max_chars > 1 and len(compact) > max_chars:
+        compact = compact[:max_chars - 1].rstrip() + "…"
+
+    return compact
+
+
+def format_failed_item_line(item: dict, max_error_chars: int = 140) -> str:
+    """Форматирует строку ошибки публикации: ссылка на донора и короткая причина сбоя."""
+    donor_url = str(item.get("donor_url") or item.get("url") or "").strip()
+    reason = summarize_error_reason(item.get("error"), max_chars=max_error_chars)
+    if donor_url:
+        return f"• {donor_url} — {reason}"
+    return f"• {reason}"
+
+
+def build_publication_report(
+    header_lines: list[str],
+    published_items: list[dict],
+    failed_items: list[dict],
+    footer_lines: list[str] = None,
+) -> str:
+    """
+    Собирает единый текст отчёта после публикации прямых ссылок или «Скан и перенос»
+    со списком созданных объявлений и расшифровкой ошибок.
+    """
+    parts = []
+    if header_lines:
+        for h_line in header_lines:
+            parts.append(str(h_line))
+
+    if published_items:
+        parts.append("")
+        parts.append(f"Опубликованные товары ({len(published_items)} шт.):")
+        for pub_item in published_items:
+            parts.append(format_published_item_line(pub_item))
+
+    if failed_items:
+        parts.append("")
+        parts.append(f"❌ Детали ошибок ({len(failed_items)} шт.):")
+        for fail_item in failed_items:
+            parts.append(format_failed_item_line(fail_item))
+
+    if footer_lines:
+        parts.append("")
+        for f_line in footer_lines:
+            parts.append(str(f_line))
+
+    return "\n".join(parts)
+
+
+def _decode_apollo_from_html(html: str) -> dict | None:
+    if not html or not isinstance(html, str):
+        return None
+
+    marker = re.search(r"window\.__APOLLO_STATE__\s*=\s*", html)
+    if not marker:
+        return None
+
+    brace_idx = html.find("{", marker.end())
+    if brace_idx == -1:
+        return None
+
+    try:
+        decoder = json.JSONDecoder()
+        apollo_obj, _end = decoder.raw_decode(html, brace_idx)
+        if isinstance(apollo_obj, dict):
+            return apollo_obj
+    except Exception:
+        return None
+
+    return None
+
+
+def extract_donor_username_from_html(html: str | None) -> str | None:
+    """
+    Извлекает логин продавца (username) со страницы карточки товара Shafa.ua
+    (сначала из window.__APOLLO_STATE__, затем по ссылке /member/<username>).
+    """
+    if not html or not isinstance(html, str):
+        return None
+
+    apollo = _decode_apollo_from_html(html)
+    if isinstance(apollo, dict):
+        prod_obj = None
+        for key, val in apollo.items():
+            if str(key).startswith("ProductDetails:") and isinstance(val, dict):
+                prod_obj = val
+                break
+
+        if prod_obj is not None:
+            for owner_field in ("owner", "seller", "user", "author"):
+                raw_owner = prod_obj.get(owner_field)
+                owner_dict = None
+                if isinstance(raw_owner, dict):
+                    owner_ref = raw_owner.get("__ref")
+                    if owner_ref and isinstance(apollo.get(owner_ref), dict):
+                        owner_dict = apollo[owner_ref]
+                    else:
+                        owner_dict = raw_owner
+                if isinstance(owner_dict, dict):
+                    for name_key in ("username", "login", "nick"):
+                        cand_name = owner_dict.get(name_key)
+                        if isinstance(cand_name, str) and cand_name.strip():
+                            return cand_name.strip().lower()
+                    for url_key in ("publicSimpleUrl", "publicUrl", "url"):
+                        cand_url = owner_dict.get(url_key)
+                        if isinstance(cand_url, str) and "/member/" in cand_url:
+                            m_url = re.search(r"/member/([a-zA-Z0-9_\-\.]+)", cand_url)
+                            if m_url:
+                                return m_url.group(1).lower()
+
+        for key, val in apollo.items():
+            if str(key).startswith("User:") and isinstance(val, dict):
+                cand_user = val.get("username")
+                if isinstance(cand_user, str) and cand_user.strip():
+                    return cand_user.strip().lower()
+
+    member_match = re.search(
+        r"""href=["'](?:https?://(?:www\.)?shafa\.ua)?(?:/uk|/ru)?/member/([a-zA-Z0-9_\-\.]+)""",
+        html,
+        flags=re.IGNORECASE,
+    )
+    if member_match:
+        return member_match.group(1).lower()
+
+    return None
+
+
+def check_donor_html_sold_or_unavailable(html: str | None, status_code: int = 200) -> bool | None:
+    """
+    Проверяет по HTTP-статусу и HTML карточки донора, продан/удалён ли товар:
+    - True: товар подтверждённо продан, удалён или возвращает 404/410;
+    - False: товар подтверждённо активен;
+    - None: не удалось достоверно определить (например, временная ошибка сети или блок).
+    """
+    if status_code in (404, 410):
+        return True
+    if status_code != 200:
+        return None
+    if not html or not isinstance(html, str):
+        return None
+
+    apollo = _decode_apollo_from_html(html)
+    if isinstance(apollo, dict):
+        for key, val in apollo.items():
+            if str(key).startswith("ProductDetails:") and isinstance(val, dict):
+                if val.get("isSold") is True:
+                    return True
+                if val.get("isDeleted") is True:
+                    return True
+                if val.get("isArchived") is True:
+                    return True
+                if val.get("isActive") is False:
+                    return True
+                if val.get("isAvailable") is False:
+                    return True
+                for field_name in ("status", "state"):
+                    raw_st = val.get(field_name)
+                    if isinstance(raw_st, str):
+                        if raw_st.strip().lower() in UNAVAILABLE_APOLLO_STATUSES:
+                            return True
+                return False
+
+    return None
+
 
 def parse_allowed_ids(raw_value: str | None) -> set[int]:
     """

@@ -22,11 +22,11 @@ from src.config import (
     BASE_DIR,
     CHROME_WORKER_LOCK_PATH,
     CROPPED_FOLDER,
+    HTTP_PAGE_TIMEOUT,
     SAVE_FOLDER,
     TG_BOT_INSTANCE_LOCK_PATH,
     TG_DEBOUNCE_SECONDS,
     TG_QUEUE_PATH,
-    TG_RUNNER_STATE_PATH,
 )
 from src.dictionaries import UI_PLACEHOLDER_TITLES
 from src.publisher.poster import ShafaPoster
@@ -36,22 +36,30 @@ from src.sync.pipeline_runner import PipelineRunner
 from src.sync.profile_store import ProfileStore
 from src.sync.sold_checker import SoldChecker
 from src.sync.tg_queue import (
+    TG_MANUAL_PROFILE_NAME,
     LinkDebounceCollector,
     TgQueueStore,
+    build_publication_report,
+    check_donor_html_sold_or_unavailable,
     deduplicate_shafa_urls,
+    extract_donor_username_from_html,
     extract_shafa_urls_from_message,
     extract_shafa_urls_from_text,
     filter_active_sold_audit_results,
+    format_failed_item_line,
+    format_published_item_line,
+    format_short_title,
     is_user_allowed,
     normalize_shafa_url,
     parse_allowed_ids,
+    summarize_error_reason,
 )
 from src.utils.display_utils import PowerSleepController
 from src.utils.file_utils import prepare_image_folder
 from src.utils.image_utils import prepare_images_for_upload
 from src.utils.lock_utils import InterProcessFileLock
 from src.utils.logger import logger
-from src.utils.state_manager import clear_state, load_state
+from src.utils.state_manager import STATE_FILE_PATH, load_state
 
 BTN_AUDIT_SOLD = "Аудит проданных"
 BTN_SCAN_AND_TRANSFER = "Скан и перенос"
@@ -228,6 +236,16 @@ def build_scan_limit_inline_keyboard(profile_name: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def get_scannable_donor_profiles(profile_store: ProfileStore) -> list[str]:
+    """Возвращает сохранённые профили реальных продавцов-доноров (без виртуального tg_manual)."""
+    all_saved = profile_store.get_saved_profiles()
+    scannable = []
+    for prof_name in all_saved:
+        if prof_name != TG_MANUAL_PROFILE_NAME:
+            scannable.append(prof_name)
+    return scannable
+
+
 class TgWorkerManager:
     """
     Единый последовательный воркер фоновых задач Chrome (asyncio.to_thread).
@@ -242,7 +260,7 @@ class TgWorkerManager:
         queue_store: TgQueueStore,
         profile_store: ProfileStore,
         lock_path: str = CHROME_WORKER_LOCK_PATH,
-        runner_state_path: str = TG_RUNNER_STATE_PATH,
+        runner_state_path: str = STATE_FILE_PATH,
     ):
         self.bot = bot
         self.queue_store = queue_store
@@ -399,6 +417,83 @@ class TgWorkerManager:
             self._current_task_title = base_title
         return acquired
 
+    def _resolve_donor_username_for_record(self, published_record: dict, http_session=None) -> str | None:
+        """
+        Определяет username донора для опубликованного по прямой ссылке товара:
+        1) из атрибутов спарсенного Product (если переданы);
+        2) по наличию donor_item_id среди уже существующих профилей data/sync_profiles/*.json;
+        3) со страницы карточки товара донора (через __APOLLO_STATE__ или ссылку /member/...).
+        """
+        product_obj = published_record.get("product")
+        if product_obj is not None:
+            for attr_name in ("donor_username", "seller_username"):
+                raw_attr = getattr(product_obj, attr_name, None)
+                if isinstance(raw_attr, str) and raw_attr.strip():
+                    return self.profile_store._clean_username(raw_attr)
+
+        donor_item_id = published_record.get("donor_item_id")
+        if donor_item_id:
+            existing_prof = self.profile_store.find_existing_profile_by_item_id(
+                str(donor_item_id),
+                exclude_profiles=(TG_MANUAL_PROFILE_NAME,),
+            )
+            if existing_prof:
+                return existing_prof
+
+        donor_url = published_record.get("donor_url")
+        if donor_url and "/member/" in str(donor_url):
+            member_match = re.search(r"/member/([^/?#]+)", str(donor_url))
+            if member_match:
+                return self.profile_store._clean_username(member_match.group(1))
+
+        if http_session is not None and donor_url:
+            try:
+                resp = http_session.get(donor_url, timeout=HTTP_PAGE_TIMEOUT)
+                raw_html = getattr(resp, "text", None)
+                if isinstance(raw_html, str) and raw_html:
+                    extracted_user = extract_donor_username_from_html(raw_html)
+                    if extracted_user:
+                        return self.profile_store._clean_username(extracted_user)
+            except Exception as err:
+                logger.debug(f"Не удалось определить автора карточки {donor_url} по HTTP: {err}")
+
+        return None
+
+    def _persist_direct_link_publication(self, published_record: dict, http_session=None) -> str:
+        """
+        Записывает опубликованный по прямой ссылке товар в базу профилей:
+        в существующий профиль data/sync_profiles/<donor>.json или в data/sync_profiles/tg_manual.json,
+        а также сразу отмечает ссылку выполненной в data/tg_queue.json.
+        """
+        donor_url = str(published_record.get("donor_url", "") or "")
+        my_url = str(published_record.get("my_item_url", "") or "")
+        donor_item_id = published_record.get("donor_item_id")
+        my_item_id = published_record.get("my_item_id")
+        title = str(published_record.get("title", "") or "")
+        price = str(published_record.get("price", "") or "")
+
+        donor_username = self._resolve_donor_username_for_record(
+            published_record,
+            http_session=http_session,
+        )
+        saved_profile_name = self.profile_store.save_manual_published_item(
+            donor_url=donor_url,
+            my_item_url=my_url,
+            donor_item_id=donor_item_id,
+            my_item_id=my_item_id,
+            title=title,
+            price=price,
+            donor_username=donor_username,
+            fallback_profile=TG_MANUAL_PROFILE_NAME,
+        )
+        if donor_url:
+            self.queue_store.update_status(donor_url, "done", my_item_url=my_url)
+        logger.info(
+            f"💾 Прямая ссылка привязана к профилю '{saved_profile_name}.json': "
+            f"донор #{donor_item_id} → мой товар #{my_item_id} ({my_url})"
+        )
+        return saved_profile_name
+
     def _execute_publish_links_sync(self, fallback_chat_id: int | None) -> list[tuple[int | None, str]]:
         pending_entries = self.queue_store.get_pending_items()
         if not pending_entries:
@@ -429,7 +524,6 @@ class TgWorkerManager:
                 self.queue_store.update_status(url, "processing")
 
             prepare_image_folder(SAVE_FOLDER)
-            clear_state(state_path=self.runner_state_path)
 
             browser = BrowserManager(
                 use_secondary_monitor=False,
@@ -456,6 +550,10 @@ class TgWorkerManager:
             def on_item_start(item, index_num, total_count):
                 self._current_task_title = f"Публикация ссылок ({index_num}/{total_count})"
 
+            def on_item_published(published_record: dict):
+                http_sess = getattr(parser, "session", None)
+                self._persist_direct_link_publication(published_record, http_session=http_sess)
+
             summary = runner.run_manual_urls(
                 urls=batch_urls,
                 auto_publish=True,
@@ -464,6 +562,7 @@ class TgWorkerManager:
                 hidden_mode=False,
                 should_stop_fn=lambda: self._stopping,
                 on_item_start_fn=on_item_start,
+                on_item_published_fn=on_item_published,
             )
 
             if not summary.get("authorized", False):
@@ -475,6 +574,14 @@ class TgWorkerManager:
                     "Войдите в аккаунт через main.py — ссылки сохранены в очереди.",
                 )]
 
+            published_items = summary.get("published_items", [])
+            failed_items = summary.get("failed_items", [])
+            newly_published_urls = set()
+            for pub_rec in published_items:
+                p_url = pub_rec.get("donor_url")
+                if p_url:
+                    newly_published_urls.add(p_url)
+
             final_state = load_state(state_path=self.runner_state_path)
             state_by_url = {}
             if isinstance(final_state, dict):
@@ -484,27 +591,22 @@ class TgWorkerManager:
                         if isinstance(st_item, dict) and st_item.get("url"):
                             state_by_url[st_item["url"]] = st_item
 
-            published_lines = []
-            failed_count = 0
-            skipped_count = 0
-
             for url in batch_urls:
+                if url in newly_published_urls:
+                    continue
+
                 st_entry = state_by_url.get(url)
                 st_status = None
                 if st_entry is not None:
                     st_status = st_entry.get("status")
 
                 if st_status in ("success", "published"):
+                    # Уже был ранее выставлен по данным StateManager (data/state.json)
                     my_url = st_entry.get("my_item_url")
                     self.queue_store.update_status(url, "done", my_item_url=my_url)
-                    if my_url:
-                        published_lines.append(f"• {my_url}")
-                    else:
-                        published_lines.append(f"• {url} (опубликовано)")
                 elif st_status == "failed":
                     err_text = st_entry.get("error")
                     self.queue_store.update_status(url, "failed", error=err_text)
-                    failed_count += 1
                 else:
                     if summary.get("stopped"):
                         self.queue_store.update_status(url, "pending")
@@ -514,21 +616,28 @@ class TgWorkerManager:
                             "skipped",
                             error="Товар продан или недоступен у донора",
                         )
-                        skipped_count += 1
 
-            report_parts = [
+            skipped_total = summary.get("skipped", 0)
+            header_lines = [
                 f"✅ Публикация по ссылкам завершена ({len(batch_urls)} шт.):",
-                f"Опубликовано: {len(published_lines)} | Пропущено (продано/404): {skipped_count} | Ошибок: {failed_count}",
+                f"• Опубликовано: {len(published_items)} шт.",
+                f"• Пропущено (ранее выставлено / продано / 404): {skipped_total} шт.",
+                f"• Ошибок: {len(failed_items)} шт.",
             ]
+            footer_lines = []
             if summary.get("stopped"):
-                report_parts.append("⚠️ Конвейер был остановлен (возможно, капча или потеря сессии). Оставшиеся ссылки сохранены в очереди.")
+                footer_lines.append(
+                    "⚠️ Конвейер был остановлен (возможно, капча или потеря сессии). "
+                    "Оставшиеся ссылки сохранены в очереди."
+                )
 
-            if published_lines:
-                report_parts.append("\nОпубликованные объявления:")
-                for line in published_lines:
-                    report_parts.append(line)
-
-            return [(target_chat_id, "\n".join(report_parts))]
+            report_text = build_publication_report(
+                header_lines=header_lines,
+                published_items=published_items,
+                failed_items=failed_items,
+                footer_lines=footer_lines,
+            )
+            return [(target_chat_id, report_text)]
 
         except Exception as err:
             logger.error(f"Сбой при публикации очереди ссылок: {err}", exc_info=True)
@@ -537,13 +646,89 @@ class TgWorkerManager:
                 if entry.get("status") == "processing":
                     entry["status"] = "pending"
             self.queue_store.save_items(items_now)
-            return [(target_chat_id, f"❌ Не удалось запустить публикацию ссылок: {err}")]
+            short_err = summarize_error_reason(str(err))
+            return [(target_chat_id, f"❌ Не удалось запустить публикацию ссылок: {short_err}")]
         finally:
             if parser is not None:
                 parser.close()
             if browser is not None:
                 browser.close()
             worker_lock.release()
+
+    def _audit_manual_profile_items(
+        self,
+        driver,
+        checker: SoldChecker,
+        scanner: ProfileScanner,
+        progress_callback=None,
+    ) -> list[dict]:
+        """
+        Проверяет товары из виртуального профиля tg_manual.json напрямую по ссылкам доноров
+        (так как у tg_manual нет единой витрины /member/tg_manual) и сверяет пропавшие с /uk/my/clothes.
+        """
+        profile_data = self.profile_store.load_profile(TG_MANUAL_PROFILE_NAME)
+        if not profile_data:
+            return []
+
+        tracked_items = []
+        for entry in profile_data.values():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("audit_ignored") is True:
+                continue
+            if entry.get("status") == "published":
+                tracked_items.append(entry)
+
+        if not tracked_items:
+            return []
+
+        temp_parser = ShafaParser()
+        missing_items = []
+        total_tracked = len(tracked_items)
+
+        try:
+            for idx, item in enumerate(tracked_items, 1):
+                donor_url = item.get("url", "")
+                item_id = str(item.get("item_id", "") or "")
+                if progress_callback is not None:
+                    progress_callback(
+                        f"Проверка прямых ссылок ({TG_MANUAL_PROFILE_NAME}): {idx}/{total_tracked}...",
+                        0.8 * (idx / total_tracked),
+                    )
+                if not donor_url:
+                    continue
+
+                is_sold = None
+                try:
+                    resp = temp_parser.session.get(donor_url, timeout=HTTP_PAGE_TIMEOUT)
+                    is_sold = check_donor_html_sold_or_unavailable(
+                        getattr(resp, "text", None),
+                        status_code=getattr(resp, "status_code", 0),
+                    )
+                except Exception as err:
+                    logger.debug(f"Ошибка HTTP-проверки ссылки донора {donor_url}: {err}")
+
+                if is_sold is True:
+                    missing_items.append(item)
+                    if item_id:
+                        self.profile_store.mark_donor_sold(TG_MANUAL_PROFILE_NAME, item_id)
+                elif is_sold is False:
+                    if item_id:
+                        self.profile_store.mark_donor_active(TG_MANUAL_PROFILE_NAME, item_id)
+        finally:
+            temp_parser.close()
+
+        if not missing_items:
+            return []
+
+        user_listings = scanner.scan_target_account_listings(driver)
+        if not user_listings:
+            logger.error(
+                "Личный кабинет вернул 0 объявлений при аудите tg_manual. Аудит остановлен для безопасности."
+            )
+            return []
+
+        return checker.match_missing_items(TG_MANUAL_PROFILE_NAME, missing_items, user_listings)
 
     def _execute_audit_sync(self, profile_name: str) -> str:
         if profile_name == "__all__":
@@ -580,12 +765,35 @@ class TgWorkerManager:
                 self._current_task_title = f"Аудит ({label}): {msg}"
 
             if profile_name == "__all__":
-                raw_results = checker.audit_all_saved_profiles(
+                raw_results = []
+                all_saved = self.profile_store.get_saved_profiles()
+                for saved_prof in all_saved:
+                    if saved_prof == TG_MANUAL_PROFILE_NAME:
+                        manual_res = self._audit_manual_profile_items(
+                            browser.driver,
+                            checker,
+                            scanner,
+                            progress_callback=on_audit_progress,
+                        )
+                        for m_entry in manual_res:
+                            raw_results.append(m_entry)
+                    else:
+                        donor_res = checker.audit_donor_profile(
+                            saved_prof,
+                            browser.driver,
+                            progress_callback=on_audit_progress,
+                        )
+                        for d_entry in donor_res:
+                            raw_results.append(d_entry)
+            elif profile_name == TG_MANUAL_PROFILE_NAME:
+                raw_results = self._audit_manual_profile_items(
                     browser.driver,
+                    checker,
+                    scanner,
                     progress_callback=on_audit_progress,
                 )
             else:
-                username = ProfileScanner.extract_username(profile_name)
+                username = self.profile_store._clean_username(profile_name)
                 raw_results = checker.audit_donor_profile(
                     username,
                     browser.driver,
@@ -620,7 +828,7 @@ class TgWorkerManager:
             worker_lock.release()
 
     def _execute_scan_and_transfer_sync(self, profile_name: str, limit: int | None) -> str:
-        username = ProfileScanner.extract_username(profile_name)
+        username = self.profile_store._clean_username(profile_name)
         if limit is not None:
             limit_label = str(limit)
         else:
@@ -703,7 +911,10 @@ class TgWorkerManager:
             )
 
             stats_final = self.profile_store.get_stats(username)
-            lines = [
+            published_items = summary.get("published_items", [])
+            failed_items = summary.get("failed_items", [])
+
+            header_lines = [
                 f"✅ Скан и перенос профиля «{username}» завершён (лимит: {limit_label}):",
                 f"• Сканирование: всего {total_cnt} шт. (новых добавлено: {new_cnt})",
                 f"• Перенесено успешно: {summary.get('success', 0)} шт.",
@@ -711,10 +922,16 @@ class TgWorkerManager:
                 f"• Ошибок: {summary.get('failed', 0)} шт.",
                 f"• Осталось в очереди pending профиля: {stats_final.get('pending', 0)} шт.",
             ]
+            footer_lines = []
             if summary.get("stopped"):
-                lines.append("⚠️ Перенос был приостановлен (капча, потеря сессии или остановка бота).")
+                footer_lines.append("⚠️ Перенос был приостановлен (капча, потеря сессии или остановка бота).")
 
-            return "\n".join(lines)
+            return build_publication_report(
+                header_lines=header_lines,
+                published_items=published_items,
+                failed_items=failed_items,
+                footer_lines=footer_lines,
+            )
 
         finally:
             if parser is not None:
@@ -795,10 +1012,10 @@ def create_bot_router(
 
     @router.message(F.text == BTN_SCAN_AND_TRANSFER)
     async def handle_scan_menu(message: Message):
-        profiles = profile_store.get_saved_profiles()
+        profiles = get_scannable_donor_profiles(profile_store)
         if not profiles:
             await message.answer(
-                "⚠️ В папке data/sync_profiles/ нет сохранённых профилей (.json).",
+                "⚠️ В папке data/sync_profiles/ нет сохранённых профилей продавцов-доноров (.json).",
                 reply_markup=build_main_menu_keyboard(),
             )
             return
@@ -820,10 +1037,10 @@ def create_bot_router(
 
     @router.callback_query(F.data == "scan_back")
     async def handle_callback_scan_back(callback: CallbackQuery):
-        profiles = profile_store.get_saved_profiles()
+        profiles = get_scannable_donor_profiles(profile_store)
         if callback.message is not None:
             if not profiles:
-                await callback.message.edit_text("⚠️ Профили не найдены.")
+                await callback.message.edit_text("⚠️ Профили доноров не найдены.")
             else:
                 kb = build_profiles_inline_keyboard(profiles, action_prefix="scan_prof", include_all=False)
                 await callback.message.edit_text(
@@ -875,7 +1092,7 @@ def create_bot_router(
             return
 
         chosen_profile = parts[1]
-        saved_profiles = profile_store.get_saved_profiles()
+        saved_profiles = get_scannable_donor_profiles(profile_store)
         if chosen_profile not in saved_profiles:
             await callback.answer("Профиль не найден", show_alert=True)
             return
@@ -903,7 +1120,7 @@ def create_bot_router(
         chosen_profile = parts[1]
         raw_limit = parts[2]
 
-        saved_profiles = profile_store.get_saved_profiles()
+        saved_profiles = get_scannable_donor_profiles(profile_store)
         if chosen_profile not in saved_profiles:
             await callback.answer("Профиль не найден", show_alert=True)
             return

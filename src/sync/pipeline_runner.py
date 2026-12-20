@@ -472,6 +472,7 @@ class PipelineRunner:
         on_progress_fn,
         on_item_skipped_fn=None,
         pre_item_check_fn=None,
+        on_item_published_fn=None,
     ) -> dict:
         processed = initial_processed
         success = initial_success
@@ -481,6 +482,8 @@ class PipelineRunner:
         measured_items = 0
         batch_filled_count = 0
         stopped = False
+        published_items = []
+        failed_items = []
 
         if not queue_items:
             return {
@@ -492,6 +495,8 @@ class PipelineRunner:
                 "avg_time": 0.0,
                 "stopped": False,
                 "authorized": True,
+                "published_items": published_items,
+                "failed_items": failed_items,
             }
 
         if not self._ensure_initial_authorization(
@@ -508,6 +513,8 @@ class PipelineRunner:
                 "avg_time": 0.0,
                 "stopped": True,
                 "authorized": False,
+                "published_items": published_items,
+                "failed_items": failed_items,
             }
 
         queue_len = len(queue_items)
@@ -567,6 +574,7 @@ class PipelineRunner:
             attempt = 0
             max_attempts = 2
             aborted_on_pause = False
+            parsed_product = None
 
             while attempt < max_attempts:
                 attempt += 1
@@ -577,6 +585,7 @@ class PipelineRunner:
                         url,
                         fallback_driver=getattr(self.browser, "driver", None),
                     )
+                    parsed_product = product_data
                     if save_single_item_files:
                         save_product_to_txt(product_data, INFO_TXT_PATH)
                         save_product_to_json(product_data, INFO_JSON_PATH)
@@ -610,6 +619,32 @@ class PipelineRunner:
                     batch_filled_count += 1
 
                     my_item_id = extract_shafa_item_id(new_url)
+                    resolved_donor_id = item_id
+                    if not resolved_donor_id:
+                        resolved_donor_id = extract_shafa_item_id(url)
+
+                    resolved_title = title
+                    raw_prod_title = getattr(product_data, "title", None)
+                    if isinstance(raw_prod_title, str) and raw_prod_title.strip():
+                        resolved_title = raw_prod_title.strip()
+
+                    resolved_price = str(item.get("price", "") or "")
+                    raw_prod_price = getattr(product_data, "price", None)
+                    if raw_prod_price is not None and str(raw_prod_price).strip():
+                        resolved_price = str(raw_prod_price).strip()
+
+                    published_record = {
+                        "donor_url": url,
+                        "donor_item_id": resolved_donor_id,
+                        "title": resolved_title,
+                        "price": resolved_price,
+                        "my_item_url": new_url,
+                        "my_item_id": my_item_id,
+                        "time_spent": time_spent,
+                        "product": product_data,
+                    }
+                    published_items.append(published_record)
+
                     if on_item_success_fn is not None:
                         on_item_success_fn(
                             item=item,
@@ -618,6 +653,8 @@ class PipelineRunner:
                             time_spent=time_spent,
                             processed_images=processed_images,
                         )
+                    if on_item_published_fn is not None:
+                        on_item_published_fn(published_record)
                     break
 
                 except _SessionIssuePauseSignal as pause_sig:
@@ -673,9 +710,31 @@ class PipelineRunner:
                         break
 
                     time_spent = round(time.perf_counter() - start_time, 2)
-                    logger.error(f"❌ Ошибка обработки товара ({title or url}): {err}", exc_info=True)
+                    if title:
+                        err_label = title
+                    else:
+                        err_label = url
+                    logger.error(f"❌ Ошибка обработки товара ({err_label}): {err}", exc_info=True)
                     failed += 1
                     processed += 1
+
+                    failed_donor_id = item_id
+                    if not failed_donor_id:
+                        failed_donor_id = extract_shafa_item_id(url)
+
+                    failed_title = title
+                    if parsed_product is not None:
+                        raw_parsed_title = getattr(parsed_product, "title", None)
+                        if isinstance(raw_parsed_title, str) and raw_parsed_title.strip():
+                            failed_title = raw_parsed_title.strip()
+
+                    failed_items.append({
+                        "donor_url": url,
+                        "donor_item_id": failed_donor_id,
+                        "title": failed_title,
+                        "error": str(err),
+                        "time_spent": time_spent,
+                    })
                     if on_item_failed_fn is not None:
                         on_item_failed_fn(item=item, error=str(err), time_spent=time_spent)
                     break
@@ -756,6 +815,8 @@ class PipelineRunner:
             "avg_time": final_avg_time,
             "stopped": stopped,
             "authorized": True,
+            "published_items": published_items,
+            "failed_items": failed_items,
         }
 
     def run_manual_urls(
@@ -771,6 +832,7 @@ class PipelineRunner:
         on_batch_pause_fn=None,
         on_item_start_fn=None,
         on_progress_fn=None,
+        on_item_published_fn=None,
     ) -> dict:
         """
         Запускает единый конвейер для списка ручных ссылок (Вкладка 1)
@@ -851,6 +913,7 @@ class PipelineRunner:
             on_item_success_fn=handle_success,
             on_item_failed_fn=handle_failed,
             on_progress_fn=on_progress_fn,
+            on_item_published_fn=on_item_published_fn,
         )
         summary["skipped"] = skipped_count + summary.get("skipped", 0)
 

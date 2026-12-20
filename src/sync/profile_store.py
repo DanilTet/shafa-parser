@@ -52,6 +52,211 @@ class ProfileStore:
         username = self._clean_username(username_or_url)
         return os.path.join(SYNC_PROFILES_DIR, f"{username}.json")
 
+    def profile_exists(self, username_or_url: str) -> bool:
+        """Проверяет, существует ли уже JSON-файл профиля донора в data/sync_profiles/."""
+        if not username_or_url:
+            return False
+        username = self._clean_username(username_or_url)
+        if not username:
+            return False
+        filepath = self.get_profile_path(username)
+        return os.path.exists(filepath)
+
+    def find_existing_profile_by_item_id(
+        self,
+        donor_item_id: str,
+        exclude_profiles: tuple = ("tg_manual",),
+    ) -> str | None:
+        """
+        Ищет среди уже существующих профилей data/sync_profiles/*.json профиль,
+        в котором присутствует карточка с указанным donor_item_id.
+        """
+        if not donor_item_id:
+            return None
+        target_id = str(donor_item_id).strip()
+        if not target_id:
+            return None
+
+        excluded = set()
+        if exclude_profiles:
+            for name in exclude_profiles:
+                excluded.add(self._clean_username(str(name)))
+
+        saved_profiles = self.get_saved_profiles()
+        for prof_name in saved_profiles:
+            if prof_name in excluded:
+                continue
+            prof_items = self.load_profile(prof_name)
+            if target_id in prof_items:
+                return prof_name
+
+        return None
+
+    def upsert_published_item(
+        self,
+        username_or_url: str,
+        donor_item_id: str,
+        donor_url: str,
+        my_item_url: str,
+        my_item_id: str = None,
+        title: str = "",
+        price: str = "",
+        donor_username: str = None,
+        my_image_hashes: list[str] = None,
+    ) -> str:
+        """
+        Создаёт или обновляет запись опубликованного товара в указанном JSON-профиле
+        (например, существующем профиле донора или tg_manual.json).
+        Возвращает нормализованное имя профиля, в который сохранена запись.
+        """
+        target_profile = self._clean_username(username_or_url)
+        if not target_profile:
+            target_profile = "tg_manual"
+
+        if donor_item_id is not None and str(donor_item_id).strip() != "":
+            key_id = str(donor_item_id).strip()
+        else:
+            fallback_slug = normalize_slug(donor_url)
+            if fallback_slug:
+                key_id = fallback_slug
+            else:
+                key_id = str(donor_url).strip()
+
+        resolved_my_id = None
+        if my_item_id is not None and str(my_item_id).strip() != "":
+            resolved_my_id = str(my_item_id).strip()
+        elif my_item_url:
+            id_match = re.search(r"/(\d+)-[a-zA-Z0-9_-]+", str(my_item_url))
+            if id_match:
+                resolved_my_id = id_match.group(1)
+            else:
+                short_match = re.search(r"/p/(\d+)", str(my_item_url))
+                if short_match:
+                    resolved_my_id = short_match.group(1)
+
+        cleaned_title = clean_item_title(title)
+        if not cleaned_title:
+            cleaned_title = self._fallback_title_from_url(donor_url)
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        profile_data = self.load_profile(target_profile)
+        existing_entry = profile_data.get(key_id)
+
+        if isinstance(existing_entry, dict):
+            entry = existing_entry
+            if donor_url:
+                entry["url"] = donor_url
+            if cleaned_title:
+                entry["title"] = cleaned_title
+            if price is not None and str(price).strip() != "":
+                entry["price"] = str(price).strip()
+            entry["status"] = "published"
+            entry["donor_state"] = "active"
+            entry["my_item_url"] = my_item_url
+            entry["my_item_id"] = resolved_my_id
+            entry["published_at"] = now_str
+            entry["error"] = None
+        else:
+            if price is not None:
+                price_str = str(price).strip()
+            else:
+                price_str = ""
+            entry = {
+                "item_id": key_id,
+                "url": donor_url,
+                "title": cleaned_title,
+                "price": price_str,
+                "status": "published",
+                "donor_state": "active",
+                "my_item_url": my_item_url,
+                "my_item_id": resolved_my_id,
+                "discovered_at": now_str,
+                "published_at": now_str,
+                "error": None,
+            }
+            profile_data[key_id] = entry
+
+        if donor_username:
+            clean_donor = self._clean_username(donor_username)
+            if clean_donor and clean_donor != target_profile:
+                entry["donor_username"] = clean_donor
+
+        if my_image_hashes:
+            entry["my_image_hashes"] = list(my_image_hashes)
+        elif self._is_hash_images_on_publish_enabled():
+            if my_item_url and not entry.get("my_image_hashes"):
+                computed_hashes = self.gallery_hash_fetcher(my_item_url)
+                if computed_hashes:
+                    entry["my_image_hashes"] = list(computed_hashes)
+
+        self.save_profile(target_profile, profile_data)
+        return target_profile
+
+    def save_manual_published_item(
+        self,
+        donor_url: str,
+        my_item_url: str,
+        donor_item_id: str = None,
+        my_item_id: str = None,
+        title: str = "",
+        price: str = "",
+        donor_username: str = None,
+        fallback_profile: str = "tg_manual",
+        my_image_hashes: list[str] = None,
+    ) -> str:
+        """
+        Сохраняет опубликованный по прямой ссылке товар в базу профилей:
+        - если известен донорский профиль и его файл уже существует в data/sync_profiles/,
+          либо товар с таким donor_item_id уже числится в одном из существующих профилей — пишет туда;
+        - иначе сохраняет связку в data/sync_profiles/tg_manual.json.
+        Возвращает имя профиля, куда была записана связка.
+        """
+        resolved_donor_id = None
+        if donor_item_id is not None and str(donor_item_id).strip() != "":
+            resolved_donor_id = str(donor_item_id).strip()
+        elif donor_url:
+            slug_match = re.search(r"/(\d+)-[a-zA-Z0-9_-]+", str(donor_url))
+            if slug_match:
+                resolved_donor_id = slug_match.group(1)
+            else:
+                short_match = re.search(r"/p/(\d+)", str(donor_url))
+                if short_match:
+                    resolved_donor_id = short_match.group(1)
+
+        clean_fallback = self._clean_username(fallback_profile)
+        if not clean_fallback:
+            clean_fallback = "tg_manual"
+
+        target_profile = None
+        if donor_username:
+            cand_profile = self._clean_username(donor_username)
+            if cand_profile and cand_profile != clean_fallback:
+                if self.profile_exists(cand_profile):
+                    target_profile = cand_profile
+
+        if target_profile is None and resolved_donor_id:
+            existing_prof = self.find_existing_profile_by_item_id(
+                resolved_donor_id,
+                exclude_profiles=(clean_fallback,),
+            )
+            if existing_prof:
+                target_profile = existing_prof
+
+        if target_profile is None:
+            target_profile = clean_fallback
+
+        return self.upsert_published_item(
+            username_or_url=target_profile,
+            donor_item_id=resolved_donor_id,
+            donor_url=donor_url,
+            my_item_url=my_item_url,
+            my_item_id=my_item_id,
+            title=title,
+            price=price,
+            donor_username=donor_username,
+            my_image_hashes=my_image_hashes,
+        )
+
     def get_saved_profiles(self) -> list[str]:
         """Возвращает список всех сохраненных профилей в базе."""
         if not os.path.exists(SYNC_PROFILES_DIR):
