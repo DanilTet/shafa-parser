@@ -117,7 +117,7 @@ def test_graphql_client_sync_and_persist_cookies(tmp_path):
 
 
 def test_graphql_client_auth_and_rate_limit_errors():
-    client = ShafaGraphQLClient()
+    client = ShafaGraphQLClient(auto_load_cookies=False)
 
     client.session.post = MagicMock(return_value=_FakeResponse(status_code=401, text="Unauthorized"))
     with pytest.raises(ShafaAuthError, match="401"):
@@ -141,8 +141,8 @@ def test_graphql_client_upload_photo_and_create_product(tmp_path):
     img_path = tmp_path / "photo1.jpg"
     img_path.write_bytes(b"\xff\xd8\xff\xe0FAKEJPEG")
 
-    client = ShafaGraphQLClient()
-    client.session.cookies.set("csrftoken", "csrf_123", domain="shafa.ua")
+    client = ShafaGraphQLClient(auto_load_cookies=False)
+    client.session.cookies.set("shafa_csrftoken", "csrf_123", domain="shafa.ua")
 
     def fake_post(url, **kwargs):
         if "files" in kwargs:
@@ -187,7 +187,7 @@ def test_graphql_client_upload_photo_and_create_product(tmp_path):
 
 
 def test_graphql_client_deactivate_and_change_price():
-    client = ShafaGraphQLClient()
+    client = ShafaGraphQLClient(auto_load_cookies=False)
     client.session.post = MagicMock(
         return_value=_FakeResponse(
             200,
