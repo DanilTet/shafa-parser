@@ -186,6 +186,8 @@ SELECTOR_CATEGORY_MODAL_BUTTONS_XPATH = (
 SELECTOR_BRAND_INPUT_XPATH = "//*[text()='Бренд']/following::input[@role='combobox'][1]"
 SELECTOR_DROPDOWN_MENU_CSS = "div[class*='menu']"
 SELECTOR_CHAR_LABELS_XPATH = "//form//section//li/div/p[1]"
+# Заполнение ключевых слов отключено по умолчанию (Shafa убрала поле из формы)
+ENABLE_KEYWORDS = False
 SELECTOR_KEYWORDS_INPUT_XPATH = "//div[text()='Введіть ключові слова']/following-sibling::div//input"
 
 # Повторные попытки атомарного сохранения JSON на Windows

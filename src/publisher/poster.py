@@ -11,6 +11,7 @@ from src.config import (
     CONFIRM_NO_ADS_TIMEOUT,
     CONFIRM_PRODUCT_PAGE_TIMEOUT,
     CONFIRM_TRANSITION_TIMEOUT,
+    ENABLE_KEYWORDS,
     PAUSE_BETWEEN_PHOTOS,
     PHOTO_UPLOAD_TIMEOUT,
     SELECTOR_BRAND_INPUT_XPATH,
@@ -218,7 +219,8 @@ class ShafaPoster:
         self._fill_additional_characteristics(product)
         
         # 5. КЛЮЧЕВЫЕ СЛОВА
-        self._fill_keywords(product)
+        if ENABLE_KEYWORDS:
+            self._fill_keywords(product)
         
         # 6. ЦЕНА ВВОДИТСЯ В САМОМ КОНЦЕ
         self._fill_price(product)

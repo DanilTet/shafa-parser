@@ -107,3 +107,69 @@ def test_poster_fill_keywords_sanitizes_donor_title_and_uses_enter():
         assert "," not in tag
     for flag in fallback_enter_flags:
         assert flag is True
+
+
+def test_publish_skips_fill_keywords_by_default():
+    poster = ShafaPoster.__new__(ShafaPoster)
+    poster.driver = MagicMock()
+    poster.driver.current_url = "https://shafa.ua/uk/new"
+    poster.wait = MagicMock()
+    poster._initial_tab_consumed = False
+
+    poster._upload_photos = MagicMock()
+    poster._fill_basic_text_fields = MagicMock()
+    poster._fill_category = MagicMock()
+    poster._fill_condition = MagicMock()
+    poster._fill_brand = MagicMock()
+    poster._fill_size = MagicMock()
+    poster._fill_color = MagicMock()
+    poster._fill_additional_characteristics = MagicMock()
+    poster._fill_keywords = MagicMock()
+    poster._fill_price = MagicMock()
+
+    product = Product(
+        title="Поло Ralph Lauren",
+        price="1200",
+        description="Опис",
+        condition="Ідеальний",
+        brand="Ralph Lauren",
+    )
+
+    poster.publish(product, [], deactivate_original=False, auto_publish=False)
+
+    poster._fill_keywords.assert_not_called()
+    poster._fill_price.assert_called_once_with(product)
+    poster.wait.until.assert_not_called()
+
+
+def test_publish_calls_fill_keywords_when_enabled():
+    poster = ShafaPoster.__new__(ShafaPoster)
+    poster.driver = MagicMock()
+    poster.driver.current_url = "https://shafa.ua/uk/new"
+    poster.wait = MagicMock()
+    poster._initial_tab_consumed = False
+
+    poster._upload_photos = MagicMock()
+    poster._fill_basic_text_fields = MagicMock()
+    poster._fill_category = MagicMock()
+    poster._fill_condition = MagicMock()
+    poster._fill_brand = MagicMock()
+    poster._fill_size = MagicMock()
+    poster._fill_color = MagicMock()
+    poster._fill_additional_characteristics = MagicMock()
+    poster._fill_keywords = MagicMock()
+    poster._fill_price = MagicMock()
+
+    product = Product(
+        title="Поло Ralph Lauren",
+        price="1200",
+        description="Опис",
+        condition="Ідеальний",
+        brand="Ralph Lauren",
+    )
+
+    with patch("src.publisher.poster.ENABLE_KEYWORDS", True):
+        poster.publish(product, [], deactivate_original=False, auto_publish=False)
+
+    poster._fill_keywords.assert_called_once_with(product)
+    poster._fill_price.assert_called_once_with(product)
