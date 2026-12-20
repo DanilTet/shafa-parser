@@ -27,6 +27,8 @@ from src.config import (
     SELECTOR_AUTH_FORM_OR_PROFILE_XPATH,
     SELECTOR_AUTH_LOGIN_BUTTON_XPATH,
 )
+from src.scraper.parser import DonorItemUnavailableError
+from src.sync.matching import normalize_slug
 from src.sync.profile_store import ProfileStore
 from src.utils.file_utils import save_product_to_json, save_product_to_txt
 from src.utils.image_hash_utils import compute_gallery_phashes_from_files, get_gallery_phashes
@@ -214,6 +216,42 @@ def detect_error_session_issue(err: Exception) -> str | None:
             return "auth"
 
     return None
+
+
+def detect_error_donor_unavailable(err: Exception) -> bool:
+    """Определяет, что ошибка парсинга вызвана тем, что товар донора уже продан, снят или возвращает 404/410."""
+    if err is None:
+        return False
+    if isinstance(err, DonorItemUnavailableError):
+        return True
+
+    text = str(err).lower()
+    unavailable_keywords = (
+        "http-статус 404",
+        "http 404",
+        "404 not found",
+        "http-статус 410",
+        "http 410",
+        "товар продан",
+        "товар продано",
+        "товар удален",
+        "товар видалено",
+        "товар неактивен",
+        "товар неактивний",
+        "товар снят",
+        "товар знято",
+        "товар недоступен",
+        "товар недоступний",
+        "оголошення неактивне",
+        "объявление неактивно",
+        "страница не найдена",
+        "сторінку не знайдено",
+    )
+    for kw in unavailable_keywords:
+        if kw in text:
+            return True
+
+    return False
 
 
 def ensure_alive_tab_focused(browser) -> bool:
@@ -432,10 +470,13 @@ class PipelineRunner:
         on_item_success_fn,
         on_item_failed_fn,
         on_progress_fn,
+        on_item_skipped_fn=None,
+        pre_item_check_fn=None,
     ) -> dict:
         processed = initial_processed
         success = initial_success
         failed = 0
+        skipped = 0
         total_time = 0.0
         measured_items = 0
         batch_filled_count = 0
@@ -447,6 +488,7 @@ class PipelineRunner:
                 "processed": processed,
                 "success": success,
                 "failed": failed,
+                "skipped": skipped,
                 "avg_time": 0.0,
                 "stopped": False,
                 "authorized": True,
@@ -462,6 +504,7 @@ class PipelineRunner:
                 "processed": processed,
                 "success": success,
                 "failed": failed,
+                "skipped": skipped,
                 "avg_time": 0.0,
                 "stopped": True,
                 "authorized": False,
@@ -474,6 +517,27 @@ class PipelineRunner:
                 logger.info("Конвейер мягко остановлен пользователем.")
                 stopped = True
                 break
+
+            if pre_item_check_fn is not None:
+                skip_reason = pre_item_check_fn(item)
+                if skip_reason:
+                    skipped += 1
+                    processed += 1
+                    if on_item_skipped_fn is not None:
+                        on_item_skipped_fn(item=item, reason=skip_reason, donor_sold=False)
+                    if measured_items > 0:
+                        avg_time = round(total_time / measured_items, 2)
+                    else:
+                        avg_time = 0.0
+                    if on_progress_fn is not None:
+                        on_progress_fn(
+                            processed=processed,
+                            total=total_items_count,
+                            success=success,
+                            failed=failed,
+                            avg_time=avg_time,
+                        )
+                    continue
 
             # 1. Пассивная проверка страницы перед началом товара (капча / слёт логина)
             pre_issue = inspect_page_for_session_issue(getattr(self.browser, "driver", None))
@@ -571,6 +635,22 @@ class PipelineRunner:
                     break
 
                 except Exception as err:
+                    if detect_error_donor_unavailable(err):
+                        if item_id:
+                            logger.warning(
+                                f"⏭️ Товар #{item_id} ({url}) уже продан/снят/404 у донора ({err}). "
+                                f"Публикация отменена, статус → skipped / sold_or_deleted."
+                            )
+                        else:
+                            logger.warning(
+                                f"⏭️ Товар ({url}) уже продан/снят/404 у донора ({err}). Пропускаем без публикации."
+                            )
+                        skipped += 1
+                        processed += 1
+                        if on_item_skipped_fn is not None:
+                            on_item_skipped_fn(item=item, reason=str(err), donor_sold=True)
+                        break
+
                     detected_issue = inspect_page_for_session_issue(getattr(self.browser, "driver", None))
                     if detected_issue is None:
                         detected_issue = detect_error_session_issue(err)
@@ -672,6 +752,7 @@ class PipelineRunner:
             "processed": processed,
             "success": success,
             "failed": failed,
+            "skipped": skipped,
             "avg_time": final_avg_time,
             "stopped": stopped,
             "authorized": True,
@@ -771,7 +852,7 @@ class PipelineRunner:
             on_item_failed_fn=handle_failed,
             on_progress_fn=on_progress_fn,
         )
-        summary["skipped"] = skipped_count
+        summary["skipped"] = skipped_count + summary.get("skipped", 0)
 
         if self.browser is not None and hidden_mode and not auto_publish and len(pending_urls) > 0:
             if summary.get("authorized", False):
@@ -803,6 +884,56 @@ class PipelineRunner:
             limit=batch_limit,
         )
         total_items = len(pending_items)
+
+        profile_data = self.profile_store.load_profile(username)
+        active_published_slugs = {}
+        for existing_id, existing_entry in profile_data.items():
+            if not isinstance(existing_entry, dict):
+                continue
+            if existing_entry.get("status") != "published":
+                continue
+            if existing_entry.get("donor_state") != "active":
+                continue
+            existing_slug_source = existing_entry.get("slug") or existing_entry.get("url", "")
+            existing_norm_slug = normalize_slug(existing_slug_source)
+            if existing_norm_slug and len(existing_norm_slug) > 3:
+                if existing_norm_slug not in active_published_slugs:
+                    resolved_existing_id = existing_entry.get("item_id")
+                    if resolved_existing_id is None or str(resolved_existing_id).strip() == "":
+                        resolved_existing_id = existing_id
+                    active_published_slugs[existing_norm_slug] = str(resolved_existing_id)
+
+        filtered_pending_items = []
+        pre_skipped_count = 0
+        for item in pending_items:
+            item_slug_source = item.get("slug") or item.get("url", "")
+            item_norm_slug = normalize_slug(item_slug_source)
+            if item_norm_slug and len(item_norm_slug) > 3 and item_norm_slug in active_published_slugs:
+                existing_active_id = active_published_slugs[item_norm_slug]
+                donor_item_id = item.get("item_id")
+                dup_reason = f"Дубль по слагу с активным опубликованным товаром #{existing_active_id}"
+                logger.info(
+                    f"⏭️ Пропуск дубля по слагу: товар #{donor_item_id} ({item.get('url', '')}) "
+                    f"совпадает по слагу с уже опубликованным активным #{existing_active_id}."
+                )
+                self.profile_store.mark_item_status(
+                    username,
+                    donor_item_id,
+                    "skipped",
+                    error=dup_reason,
+                )
+                pre_skipped_count += 1
+            else:
+                filtered_pending_items.append(item)
+
+        if on_progress_fn is not None and pre_skipped_count > 0:
+            on_progress_fn(
+                processed=pre_skipped_count,
+                total=total_items,
+                success=0,
+                failed=0,
+                avg_time=0.0,
+            )
 
         def handle_success(
             item: dict,
@@ -844,15 +975,28 @@ class PipelineRunner:
                 error=error,
             )
 
+        def handle_skipped(item: dict, reason: str, donor_sold: bool = False):
+            donor_item_id = item["item_id"]
+            target_donor_state = None
+            if donor_sold:
+                target_donor_state = "sold_or_deleted"
+            self.profile_store.mark_item_status(
+                username,
+                donor_item_id,
+                "skipped",
+                error=reason,
+                donor_state=target_donor_state,
+            )
+
         summary = self._run_queue(
-            queue_items=pending_items,
+            queue_items=filtered_pending_items,
             auto_publish=auto_publish,
             deactivate_original=False,
             use_secondary_monitor=use_secondary_monitor,
             hidden_mode=hidden_mode,
             save_single_item_files=False,
             total_items_count=total_items,
-            initial_processed=0,
+            initial_processed=pre_skipped_count,
             initial_success=0,
             should_stop_fn=should_stop_fn,
             request_login_fn=request_login_fn,
@@ -862,10 +1006,11 @@ class PipelineRunner:
             on_item_success_fn=handle_success,
             on_item_failed_fn=handle_failed,
             on_progress_fn=on_progress_fn,
+            on_item_skipped_fn=handle_skipped,
         )
-        summary["skipped"] = 0
+        summary["skipped"] = pre_skipped_count + summary.get("skipped", 0)
 
-        if self.browser is not None and hidden_mode and total_items > 0:
+        if self.browser is not None and hidden_mode and len(filtered_pending_items) > 0:
             if summary.get("authorized", False):
                 self.browser.reveal_window(use_secondary_monitor=use_secondary_monitor)
 

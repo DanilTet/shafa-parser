@@ -23,6 +23,61 @@ from src.utils.brand_utils import check_parsed_brand_consistency, clean_brand_na
 from src.utils.logger import logger
 
 
+class DonorItemUnavailableError(RuntimeError):
+    """Исключение, когда карточка товара донора уже продана, снята с публикации или возвращает 404/410."""
+
+
+UNAVAILABLE_PRODUCT_STATUSES = (
+    "sold",
+    "deleted",
+    "deactivated",
+    "inactive",
+    "archived",
+    "removed",
+    "unavailable",
+    "not_available",
+    "blocked",
+)
+
+UNAVAILABLE_PAGE_TITLE_MARKERS = (
+    "404",
+    "сторінку не знайдено",
+    "страница не найдена",
+    "товар продано",
+    "товар продан",
+    "товар видалено",
+    "товар удален",
+    "оголошення неактивне",
+    "объявление неактивно",
+)
+
+
+def _check_apollo_product_available(prod: dict, url: str):
+    """Проверяет по данным ProductDetails из Apollo, что товар донора ещё активен и не продан/удален."""
+    if not isinstance(prod, dict):
+        return
+
+    if prod.get("isSold") is True:
+        raise DonorItemUnavailableError(f"Товар продан у донора (isSold=True): {url}")
+    if prod.get("isDeleted") is True:
+        raise DonorItemUnavailableError(f"Товар удален у донора (isDeleted=True): {url}")
+    if prod.get("isArchived") is True:
+        raise DonorItemUnavailableError(f"Товар в архиве у донора (isArchived=True): {url}")
+    if prod.get("isActive") is False:
+        raise DonorItemUnavailableError(f"Товар неактивен у донора (isActive=False): {url}")
+    if prod.get("isAvailable") is False:
+        raise DonorItemUnavailableError(f"Товар недоступен у донора (isAvailable=False): {url}")
+
+    for field_name in ("status", "state"):
+        raw_status = prod.get(field_name)
+        if isinstance(raw_status, str):
+            norm_status = raw_status.strip().lower()
+            if norm_status in UNAVAILABLE_PRODUCT_STATUSES:
+                raise DonorItemUnavailableError(
+                    f"Товар недоступен у донора ({field_name}={raw_status}): {url}"
+                )
+
+
 def extract_apollo_state_from_html(html: str) -> dict:
     """
     Надёжно извлекает объект JSON window.__APOLLO_STATE__ из HTML-страницы
@@ -81,6 +136,8 @@ class ShafaParser:
         logger.info(f"Сбор данных товара: {url}")
         try:
             return self._parse_via_http(url)
+        except DonorItemUnavailableError:
+            raise
         except Exception as err:
             logger.warning(f"Прямой парсинг через HTTP не удался ({err}).")
             if fallback_driver is not None:
@@ -90,8 +147,14 @@ class ShafaParser:
 
     def _parse_via_http(self, url: str) -> Product:
         resp = self.session.get(url, timeout=HTTP_PAGE_TIMEOUT)
+        if resp.status_code in (404, 410):
+            raise DonorItemUnavailableError(f"Товар недоступен у донора (HTTP-статус {resp.status_code}): {url}")
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP-статус {resp.status_code}")
+
+        resp_url = str(getattr(resp, "url", "") or "").lower()
+        if "/404" in resp_url:
+            raise DonorItemUnavailableError(f"Товар недоступен у донора (редирект на 404): {url}")
 
         apollo = extract_apollo_state_from_html(resp.text)
         return self._build_product_from_apollo_state(apollo, url)
@@ -113,6 +176,8 @@ class ShafaParser:
         prod = apollo[prod_key]
         if not isinstance(prod, dict):
             raise ValueError("Объект ProductDetails имеет неверный формат")
+
+        _check_apollo_product_available(prod, url)
 
         raw_id = prod.get("id")
         item_id = None
@@ -351,6 +416,8 @@ class ShafaParser:
                 if isinstance(js_apollo, dict) and len(js_apollo) > 0:
                     logger.info("Браузерный fallback: получен window.__APOLLO_STATE__ через execute_script.")
                     return self._build_product_from_apollo_state(js_apollo, url)
+            except DonorItemUnavailableError:
+                raise
             except Exception as apollo_err:
                 logger.warning(
                     f"Браузерный fallback через __APOLLO_STATE__ не сработал ({apollo_err}). "
@@ -376,6 +443,22 @@ class ShafaParser:
 
         title_el = wait.until(EC.presence_of_element_located((By.TAG_NAME, "h1")))
         title = title_el.text.strip()
+
+        current_url = ""
+        try:
+            raw_current_url = getattr(driver, "current_url", "")
+            if isinstance(raw_current_url, str):
+                current_url = raw_current_url.strip().lower()
+        except Exception:
+            current_url = ""
+
+        if "/404" in current_url:
+            raise DonorItemUnavailableError(f"Страница товара не найдена (404): {url}")
+
+        low_title = title.lower()
+        for marker in UNAVAILABLE_PAGE_TITLE_MARKERS:
+            if marker in low_title:
+                raise DonorItemUnavailableError(f"Товар недоступен у донора ('{title}'): {url}")
 
         try:
             read_more = driver.find_element(By.XPATH, SELECTOR_FALLBACK_READ_MORE_XPATH)

@@ -158,7 +158,7 @@ class ShafaApp(ctk.CTk):
         self.deactivate_checkbox = ctk.CTkCheckBox(self.settings_frame, text="Деактивировать оригинал", variable=self.deactivate_var)
         self.deactivate_checkbox.grid(row=0, column=0, padx=10, pady=(8, 2), sticky="w")
         
-        self.autopublish_var = ctk.BooleanVar(value=False)
+        self.autopublish_var = ctk.BooleanVar(value=True)
         self.autopublish_checkbox = ctk.CTkCheckBox(self.settings_frame, text="Опубликовывать автоматически", variable=self.autopublish_var)
         self.autopublish_checkbox.grid(row=0, column=1, padx=10, pady=(8, 2), sticky="w")
         
@@ -303,7 +303,7 @@ class ShafaApp(ctk.CTk):
         self.reconcile_button.grid(row=1, column=1, padx=10, pady=(0, 6), sticky="w")
 
         # Чекбоксы синхронизации
-        self.sync_autopublish_var = ctk.BooleanVar(value=False)
+        self.sync_autopublish_var = ctk.BooleanVar(value=True)
         self.sync_autopublish_cb = ctk.CTkCheckBox(self.sync_settings_frame, text="Опубликовывать сразу", variable=self.sync_autopublish_var)
         self.sync_autopublish_cb.grid(row=0, column=2, padx=10, pady=(6, 2), sticky="w")
 

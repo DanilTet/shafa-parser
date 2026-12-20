@@ -174,15 +174,23 @@ class ProfileStore:
                 except OSError:
                     pass
 
-    def upsert_scanned_items(self, username_or_url: str, scanned_items: list[dict]) -> tuple[int, int]:
+    def upsert_scanned_items(
+        self,
+        username_or_url: str,
+        scanned_items: list[dict],
+        is_full_scan: bool = True,
+    ) -> tuple[int, int]:
         """
         Добавляет новые отсканированные товары в базу.
+        При полном успешном сканировании (is_full_scan=True и непустом списке scanned_items)
+        помечает пропавшие с витрины pending-записи как donor_state='sold_or_deleted' и status='skipped'.
         Возвращает (количество_новых_товаров, общее_количество).
         """
         username = self._clean_username(username_or_url)
         profile_data = self.load_profile(username)
         new_count = 0
         relinked_count = 0
+        stale_pending_count = 0
 
         scanned_ids = set()
         for scanned in scanned_items:
@@ -272,10 +280,24 @@ class ProfileStore:
 
                 profile_data[item_id]["donor_state"] = "active"
 
+        if is_full_scan and len(scanned_ids) > 0:
+            for existing_id, existing_entry in profile_data.items():
+                if not isinstance(existing_entry, dict):
+                    continue
+                if existing_entry.get("audit_ignored") is True:
+                    continue
+                if existing_entry.get("status") == "pending" and existing_id not in scanned_ids:
+                    existing_entry["donor_state"] = "sold_or_deleted"
+                    existing_entry["status"] = "skipped"
+                    existing_entry["error"] = "Товар продан или удален у донора (отсутствует на витрине при сканировании)"
+                    stale_pending_count += 1
+
         self.save_profile(username, profile_data)
         msg = f"Профиль '{username}': добавлено новых: {new_count}"
         if relinked_count > 0:
             msg += f", перепривязано перевыставленных: {relinked_count}"
+        if stale_pending_count > 0:
+            msg += f", списано пропавших pending: {stale_pending_count}"
         msg += f", всего в базе: {len(profile_data)}"
         logger.info(msg)
         return new_count, len(profile_data)
@@ -289,6 +311,7 @@ class ProfileStore:
         my_item_url: str = None,
         my_item_id: str = None,
         my_image_hashes: list[str] = None,
+        donor_state: str = None,
     ):
         """Обновляет статус конкретного товара и опционально привязывает ссылку на опубликованный товар."""
         username = self._clean_username(username_or_url)
@@ -297,6 +320,8 @@ class ProfileStore:
 
         if item_id in profile_data:
             profile_data[item_id]["status"] = status
+            if donor_state is not None:
+                profile_data[item_id]["donor_state"] = donor_state
             if status == "published":
                 profile_data[item_id]["published_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 profile_data[item_id]["error"] = None
