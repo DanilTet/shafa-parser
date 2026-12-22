@@ -7,8 +7,15 @@ import src.sync.profile_store as profile_store_module
 from src.browser.manager import BrowserManager
 from src.config import TG_DEBOUNCE_SECONDS
 from src.models import Product
+from src.publisher.poster import deactivate_my_item
+from src.scraper.parser import DonorItemUnavailableError
 from src.sync.category_utils import format_category_label, parse_category_from_url
-from src.sync.pipeline_runner import PipelineRunner
+from src.sync.pipeline_runner import (
+    PipelineRunner,
+    fetch_my_item_live_stats,
+    filter_my_active_items,
+    summarize_my_active_categories,
+)
 from src.sync.profile_store import ProfileStore
 from src.utils.display_utils import (
     ES_CONTINUOUS,
@@ -18,17 +25,24 @@ from src.utils.display_utils import (
 from src.utils.lock_utils import InterProcessFileLock
 from src.utils.state_manager import load_state
 from tg_bot import (
+    BTN_RELIST_OLD,
     BTN_SCAN_AND_TRANSFER,
     TG_MANUAL_PROFILE_NAME,
     AllowedUsersMiddleware,
     LinkDebounceCollector,
+    RelistSelectionState,
     ScanSelectionState,
     TgQueueStore,
     TgWorkerManager,
     build_categories_menu,
     build_category_volume_menu,
+    build_main_menu_keyboard,
     build_manual_selection_menu,
     build_publication_report,
+    build_relist_categories_menu,
+    build_relist_limit_menu,
+    build_relist_manual_selection_menu,
+    build_relist_report,
     build_scan_mode_inline_keyboard,
     build_scan_profiles_inline_keyboard,
     create_bot_router,
@@ -1199,4 +1213,665 @@ def test_callback_data_lengths_pagination_and_manual_selection_flow(tmp_path, mo
         assert worker.enqueue_scan_only.await_count == 1
 
     asyncio.run(run_callback_flow())
+
+
+# =============================================================================
+# 7. Поднятие старых товаров (Перевыставление): сортировка, конвейер, TG-навигация
+# =============================================================================
+
+
+def test_profile_store_published_summary_and_oldest_items_sorting(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir()
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+
+    store = ProfileStore()
+    payload = {
+        "301": {
+            "item_id": "301",
+            "url": "https://shafa.ua/uk/women/platya/301-suknya-new",
+            "title": "Сукня найновіша",
+            "price": "900",
+            "status": "published",
+            "donor_state": "active",
+            "my_item_id": "9301",
+            "my_item_url": "https://shafa.ua/uk/women/platya/9301-my-suknya-new",
+            "published_at": "2026-12-10T10:00:00",
+        },
+        "302": {
+            "item_id": "302",
+            "url": "https://shafa.ua/uk/women/platya/302-suknya-old",
+            "title": "Сукня стара",
+            "price": "700",
+            "status": "published",
+            "donor_state": "active",
+            "my_item_id": "9302",
+            "my_item_url": "https://shafa.ua/uk/women/platya/9302-my-suknya-old",
+            "published_at": "2026-01-15 08:30:00 (автосверка)",
+        },
+        "303": {
+            "item_id": "303",
+            "url": "https://shafa.ua/uk/women/platya/303-suknya-no-date",
+            "title": "Сукня без дати",
+            "price": "650",
+            "status": "published",
+            "donor_state": "active",
+            "my_item_id": "9303",
+            "my_item_url": "https://shafa.ua/uk/women/platya/9303-my-suknya-no-date",
+            "published_at": None,
+        },
+        "304": {
+            "item_id": "304",
+            "url": "https://shafa.ua/uk/men/rubashki/304-sorochka-mid",
+            "title": "Сорочка середня",
+            "price": "500",
+            "status": "published",
+            "donor_state": "active",
+            "my_item_id": "9304",
+            "my_item_url": "https://shafa.ua/uk/men/rubashki/9304-my-sorochka-mid",
+            "published_at": "2026-06-01 12:00:00",
+        },
+        "305": {
+            "item_id": "305",
+            "url": "https://shafa.ua/uk/men/rubashki/305-sorochka-pending",
+            "title": "Сорочка pending",
+            "price": "450",
+            "status": "pending",
+            "donor_state": "active",
+            "published_at": None,
+        },
+    }
+    store.save_profile("relist_shop", payload)
+
+    # 1. Сводка published-категорий (сортировка по убыванию, pending исключены)
+    summary = store.get_published_categories_summary("relist_shop")
+    assert len(summary) == 2
+    assert summary[0] == {
+        "category_key": "women/platya",
+        "category_label": "Жін: Сукні",
+        "count": 3,
+    }
+    assert summary[1] == {
+        "category_key": "men/rubashki",
+        "category_label": "Чол: Сорочки",
+        "count": 1,
+    }
+
+    # 2. Сортировка всех published от самых старых к новым (без published_at — самые первые)
+    oldest_all = store.get_oldest_published_items("relist_shop")
+    ordered_ids = []
+    for entry in oldest_all:
+        ordered_ids.append(entry["item_id"])
+    assert ordered_ids == ["303", "302", "304", "301"]
+
+    # 3. Фильтрация по категории и limit
+    oldest_platya_two = store.get_oldest_published_items(
+        "relist_shop",
+        category_key="women/platya",
+        limit=2,
+    )
+    platya_ids = []
+    for entry in oldest_platya_two:
+        platya_ids.append(entry["item_id"])
+    assert platya_ids == ["303", "302"]
+
+
+def test_deactivate_my_item_handles_already_inactive_and_active_item():
+    # Случай 1: объявление уже снято / 404
+    inactive_driver = MagicMock()
+    inactive_driver.window_handles = ["h1"]
+    inactive_driver.current_window_handle = "h1"
+    inactive_driver.current_url = "https://shafa.ua/uk/women/9001-removed"
+    inactive_driver.title = "Сторінку не знайдено — Shafa"
+    inactive_driver.find_elements.return_value = []
+
+    with patch("src.publisher.poster.time.sleep"):
+        assert deactivate_my_item(inactive_driver, "9001", "https://shafa.ua/uk/women/9001-removed") is True
+
+    # Случай 2: активное объявление с кнопкой «Деактивувати»
+    active_driver = MagicMock()
+    active_driver.window_handles = ["h1"]
+    active_driver.current_window_handle = "h1"
+    active_driver.current_url = "https://shafa.ua/uk/women/9002-active"
+    active_driver.title = "Куртка Zara — Shafa"
+
+    deact_btn = MagicMock()
+    deact_btn.is_displayed.return_value = True
+    state_flags = {"clicked": False}
+
+    def fake_exec_script(script, *args):
+        if "click()" in str(script):
+            state_flags["clicked"] = True
+
+    active_driver.execute_script.side_effect = fake_exec_script
+
+    def fake_find_elements(by, val):
+        if "Деактивувати" in str(val) and not state_flags["clicked"]:
+            return [deact_btn]
+        return []
+
+    active_driver.find_elements.side_effect = fake_find_elements
+
+    with patch("src.publisher.poster.time.sleep"):
+        assert deactivate_my_item(active_driver, "9002", "https://shafa.ua/uk/women/9002-active") is True
+    assert state_flags["clicked"] is True
+
+
+def test_run_profile_relist_active_and_sold_donors(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir()
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+
+    store = ProfileStore()
+    store.save_profile(
+        "relist_donor",
+        {
+            "401": {
+                "item_id": "401",
+                "url": "https://shafa.ua/uk/women/platya/401-live-donor",
+                "title": "Сукня живий донор",
+                "price": "800",
+                "status": "published",
+                "donor_state": "active",
+                "my_item_id": "8401",
+                "my_item_url": "https://shafa.ua/uk/women/platya/8401-old-my-live",
+                "published_at": "2026-01-01T10:00:00",
+            },
+            "402": {
+                "item_id": "402",
+                "url": "https://shafa.ua/uk/women/platya/402-sold-donor",
+                "title": "Сукня проданий донор",
+                "price": "750",
+                "status": "published",
+                "donor_state": "active",
+                "my_item_id": "8402",
+                "my_item_url": "https://shafa.ua/uk/women/platya/8402-old-my-sold",
+                "published_at": "2026-01-02T10:00:00",
+            },
+            "403": {
+                "item_id": "403",
+                "url": "https://shafa.ua/uk/women/platya/403-newer-donor",
+                "title": "Сукня новіша (поза лімітом)",
+                "price": "950",
+                "status": "published",
+                "donor_state": "active",
+                "my_item_id": "8403",
+                "my_item_url": "https://shafa.ua/uk/women/platya/8403-old-my-newer",
+                "published_at": "2026-12-01T10:00:00",
+            },
+        },
+    )
+
+    mock_browser = MagicMock()
+    mock_browser.is_authorized.return_value = True
+    mock_browser.driver = MagicMock()
+    mock_browser.driver.current_url = "https://shafa.ua/uk/new"
+    mock_browser.driver.title = "Shafa"
+    mock_browser.driver.find_elements.return_value = []
+
+    call_order = []
+
+    def fake_parse(url, fallback_driver=None):
+        call_order.append(f"parse:{url}")
+        if "401" in url:
+            return Product(
+                title="Сукня живий донор оновлена",
+                price="820",
+                description="Опис",
+                condition="Новий",
+                brand="Zara",
+                original_url=url,
+                downloaded_images=["a.jpg"],
+            )
+        raise DonorItemUnavailableError("HTTP-статус 404: товар продано або видалено")
+
+    mock_parser = MagicMock()
+    mock_parser.parse_item.side_effect = fake_parse
+
+    deactivated_calls = []
+
+    def fake_deactivate(driver, my_item_id, my_item_url):
+        call_order.append(f"deactivate:{my_item_id}")
+        deactivated_calls.append((my_item_id, my_item_url))
+        return True
+
+    def fake_publish(product, images, deactivate_original=False, auto_publish=False):
+        call_order.append(f"publish:{product.original_url}")
+        assert deactivate_original is False
+        assert auto_publish is True
+        return "https://shafa.ua/uk/women/platya/99401-new-relisted-suknya"
+
+    mock_poster = MagicMock()
+    mock_poster.deactivate_my_item.side_effect = fake_deactivate
+    mock_poster.publish.side_effect = fake_publish
+
+    runner = PipelineRunner(
+        browser=mock_browser,
+        poster=mock_poster,
+        parser=mock_parser,
+        profile_store=store,
+        prepare_images_fn=lambda imgs, folder: ["crop.jpg"],
+        pause_min=0.0,
+        pause_max=0.0,
+    )
+
+    report = runner.run_profile_relist(
+        username_or_url="relist_donor",
+        category_key="women/platya",
+        limit=2,
+        headless=True,
+    )
+
+    assert report["authorized"] is True
+    assert report["total"] == 2
+    assert report["relisted"] == 1
+    assert report["sold_removed"] == 1
+    assert report["failed"] == 0
+
+    # Порядок для живого донора: parse -> deactivate -> publish; для проданого: parse -> deactivate
+    assert call_order == [
+        "parse:https://shafa.ua/uk/women/platya/401-live-donor",
+        "deactivate:8401",
+        "publish:https://shafa.ua/uk/women/platya/401-live-donor",
+        "parse:https://shafa.ua/uk/women/platya/402-sold-donor",
+        "deactivate:8402",
+    ]
+    assert deactivated_calls == [
+        ("8401", "https://shafa.ua/uk/women/platya/8401-old-my-live"),
+        ("8402", "https://shafa.ua/uk/women/platya/8402-old-my-sold"),
+    ]
+
+    # Проверяем обновление JSON профиля
+    updated = store.load_profile("relist_donor")
+    assert updated["401"]["status"] == "published"
+    assert updated["401"]["my_item_id"] == "99401"
+    assert updated["401"]["my_item_url"] == "https://shafa.ua/uk/women/platya/99401-new-relisted-suknya"
+    assert "T" in updated["401"]["published_at"]
+    assert updated["401"]["published_at"] != "2026-01-01T10:00:00"
+
+    assert updated["402"]["status"] == "skipped"
+    assert updated["402"]["donor_state"] == "sold_or_deleted"
+
+    # 403 не тронут (вне limit=2)
+    assert updated["403"]["my_item_id"] == "8403"
+    assert updated["403"]["published_at"] == "2026-12-01T10:00:00"
+
+
+def test_scan_my_active_items_and_run_my_relist_updates_donor_profiles(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir()
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+
+    store = ProfileStore()
+    store.save_profile(
+        "elena_tet",
+        {
+            "5001": {
+                "item_id": "5001",
+                "url": "https://shafa.ua/uk/women/platya/5001-donor-suknya",
+                "title": "Сукня Zara",
+                "price": "800",
+                "status": "published",
+                "donor_state": "active",
+                "my_item_id": "8101",
+                "my_item_url": "https://shafa.ua/uk/women/platya/8101-my-old-suknya",
+                "published_at": "2026-01-10T09:00:00",
+            },
+        },
+    )
+
+    mock_browser = MagicMock()
+    mock_browser.is_authorized.return_value = True
+    mock_browser.driver = MagicMock()
+    mock_browser.driver.current_url = "https://shafa.ua/uk/my/clothes"
+    mock_browser.driver.title = "Мої товари — Shafa"
+    mock_browser.driver.find_elements.return_value = []
+
+    mock_scanner = MagicMock()
+    # В кабинете товары без дат (8202 и 8101) НЕ должны подставлять фейковую дату из ProfileStore;
+    # с реальной датой (8305) сортируются по дате по возрастанию, без даты — строго по возрастанию item_id
+    mock_scanner.scan_target_account_listings.return_value = [
+        {
+            "item_id": "8305",
+            "url": "/uk/women/platya/8305-my-newest-suknya",
+            "title": "Сукня найновіша",
+            "price": "950",
+            "image_url": "https://img.shafa.ua/8305.jpg",
+            "published_at": None,
+            "likes_count": 7,
+        },
+        {
+            "item_id": "8202",
+            "url": "https://shafa.ua/uk/men/rubashki/8202-my-sorochka",
+            "title": "Сорочка чоловіча",
+            "price": "500",
+            "image_url": "https://img.shafa.ua/8202.jpg",
+            "published_at": None,
+            "likes_count": None,
+        },
+        {
+            "item_id": "8101",
+            "url": "https://shafa.ua/uk/women/platya/8101-my-old-suknya",
+            "title": "Сукня стара Zara",
+            "price": "800",
+            "image_url": "https://img.shafa.ua/8101.jpg",
+            "published_at": None,
+            "likes_count": 3,
+        },
+    ]
+
+    call_order = []
+
+    def fake_parse(url, fallback_driver=None):
+        call_order.append(f"parse:{url}")
+        if "8101" in url:
+            return Product(
+                title="Сукня стара Zara",
+                price="800",
+                description="Опис з моєї картки",
+                condition="Ідеальний",
+                brand="Zara",
+                original_url=url,
+                downloaded_images=["my_img.jpg"],
+            )
+        raise RuntimeError("Помилка читання картки")
+
+    mock_parser = MagicMock()
+    mock_parser.parse_item.side_effect = fake_parse
+
+    def fake_deactivate(driver, my_item_id, my_item_url):
+        call_order.append(f"deactivate:{my_item_id}")
+        return True
+
+    def fake_publish(product, images, deactivate_original=False, auto_publish=False):
+        call_order.append(f"publish:{product.original_url}")
+        assert deactivate_original is False
+        assert auto_publish is True
+        return "https://shafa.ua/uk/women/platya/99101-my-relisted-suknya"
+
+    mock_poster = MagicMock()
+    mock_poster.deactivate_my_item.side_effect = fake_deactivate
+    mock_poster.publish.side_effect = fake_publish
+
+    runner = PipelineRunner(
+        browser=mock_browser,
+        poster=mock_poster,
+        parser=mock_parser,
+        profile_store=store,
+        prepare_images_fn=lambda imgs, folder: ["crop.jpg"],
+        pause_min=0.0,
+        pause_max=0.0,
+        profile_scanner=mock_scanner,
+    )
+
+    # 1. Сканирование моих объявлений: без дат сортировка строго по возрастанию числового item_id,
+    # а фейковая дата из elena_tet.json (2026-01-10) НЕ подставляется
+    my_items = runner.scan_my_active_items(headless=True)
+    scanned_ids = []
+    for rec in my_items:
+        scanned_ids.append(rec["item_id"])
+    assert scanned_ids == ["8101", "8202", "8305"]
+    assert my_items[0]["category_key"] == "women/platya"
+    assert my_items[0]["category_label"] == "Жін: Сукні"
+    assert my_items[0]["published_at"] is None
+    assert my_items[0]["published_date"] == ""
+    assert my_items[0]["likes_count"] == 3
+    assert my_items[1]["likes_count"] is None
+    assert my_items[2]["url"] == "https://shafa.ua/uk/women/platya/8305-my-newest-suknya"
+    assert my_items[2]["likes_count"] == 7
+
+    cats = summarize_my_active_categories(my_items)
+    assert len(cats) == 2
+    assert cats[0]["category_key"] == "women/platya"
+    assert cats[0]["count"] == 2
+    assert cats[1]["category_key"] == "men/rubashki"
+    assert cats[1]["count"] == 1
+
+    # 2. Перевыставление 2 самых старых в категории women/platya (8101 -> успех, 8305 -> ошибка)
+    report = runner.run_my_relist(
+        category_key="women/platya",
+        limit=2,
+        headless=True,
+        my_items=my_items,
+    )
+
+    assert report["authorized"] is True
+    assert report["total"] == 2
+    assert report["relisted"] == 1
+    assert report["failed"] == 1
+    assert report["updated_profiles"] == ["elena_tet"]
+
+    assert call_order == [
+        "parse:https://shafa.ua/uk/women/platya/8101-my-old-suknya",
+        "deactivate:8101",
+        "publish:https://shafa.ua/uk/women/platya/8101-my-old-suknya",
+        "parse:https://shafa.ua/uk/women/platya/8305-my-newest-suknya",
+    ]
+
+    # Проверяем, что связка в elena_tet.json автоматически обновилась для «Аудита проданных»
+    elena_after = store.load_profile("elena_tet")
+    assert elena_after["5001"]["my_item_id"] == "99101"
+    assert elena_after["5001"]["my_item_url"] == "https://shafa.ua/uk/women/platya/99101-my-relisted-suknya"
+    assert "T" in elena_after["5001"]["published_at"]
+    assert elena_after["5001"]["published_at"] != "2026-01-10T09:00:00"
+
+    # Проверяем отчёт для Telegram (< 4096 символов)
+    report_text = build_relist_report(
+        category_label="Жін: Сукні",
+        limit_label="2 самых старых",
+        summary=report,
+    )
+    assert "https://shafa.ua/uk/women/platya/99101-my-relisted-suknya" in report_text
+    assert "elena_tet" in report_text
+    assert "Помилка читання картки" in report_text
+    for chunk in split_telegram_message(report_text):
+        assert len(chunk) <= 4096
+
+
+def test_tg_relist_menu_and_callback_navigation_flow(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir()
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+
+    # Проверяем наличие кнопки в главном меню
+    main_kb = build_main_menu_keyboard()
+    menu_texts = []
+    for row in main_kb.keyboard:
+        for btn in row:
+            menu_texts.append(btn.text)
+    assert BTN_RELIST_OLD in menu_texts
+
+    store = ProfileStore()
+    cat_slugs = [
+        "verhnyaya-odezhda",
+        "kofty",
+        "platya",
+        "yubki",
+        "dzhinsy",
+        "rubashki",
+        "shorty",
+        "kostyumy",
+        "sumki",
+    ]
+    my_items = []
+    seq = 5000
+    for c_idx, slug in enumerate(cat_slugs):
+        if c_idx == 0:
+            cnt = 8
+        else:
+            cnt = 1
+        for k in range(cnt):
+            seq += 1
+            item_url = f"https://shafa.ua/uk/women/{slug}/{seq}-my-item-{k}"
+            cat_key, cat_label = parse_category_from_url(item_url)
+            my_items.append({
+                "item_id": str(seq),
+                "url": item_url,
+                "title": f"Моя річ {seq} Zara",
+                "price": str(450 + k * 50),
+                "category_key": cat_key,
+                "category_label": cat_label,
+            })
+
+    cats = summarize_my_active_categories(my_items)
+    assert len(cats) == 9
+
+    def assert_all_callbacks_short(markup):
+        for row in markup.inline_keyboard:
+            for btn in row:
+                assert btn.callback_data is not None
+                assert len(btn.callback_data.encode("utf-8")) < 64
+
+    _c_text, c_kb = build_relist_categories_menu(cats, page=0)
+    assert_all_callbacks_short(c_kb)
+    assert c_kb.inline_keyboard[0][0].text == "Все категории (всего 16)"
+
+    _l_text, l_kb = build_relist_limit_menu("Жін: Верхній одяг", 8)
+    assert_all_callbacks_short(l_kb)
+
+    outerwear_items = filter_my_active_items(my_items, category_key="women/verhnyaya-odezhda")
+    man_text, man_kb = build_relist_manual_selection_menu(
+        "Жін: Верхній одяг",
+        outerwear_items,
+        selected_ids=["5001"],
+        page=0,
+    )
+    assert_all_callbacks_short(man_kb)
+    assert "https://shafa.ua/uk/women/verhnyaya-odezhda/5001-my-item-0" in man_text
+    assert "450 грн" in man_kb.inline_keyboard[0][0].text
+    assert man_kb.inline_keyboard[7][0].text == "🚀 Перевыставить выбранные (1)"
+
+    async def run_relist_callbacks():
+        queue_store = TgQueueStore(str(tmp_path / "tg_queue.json"))
+        worker = MagicMock()
+        worker.enqueue_scan_my_items = AsyncMock()
+        worker.enqueue_relist = AsyncMock()
+        worker.bot = MagicMock()
+        worker.bot.send_message = AsyncMock()
+        debouncer = MagicMock()
+        power = MagicMock()
+        relist_state = RelistSelectionState()
+
+        router = create_bot_router(
+            queue_store=queue_store,
+            profile_store=store,
+            worker=worker,
+            debouncer=debouncer,
+            power_controller=power,
+            relist_state=relist_state,
+        )
+
+        async def dispatch_message(text_val: str):
+            msg = SimpleNamespace(
+                text=text_val,
+                chat=SimpleNamespace(id=888),
+                from_user=SimpleNamespace(id=666),
+                answer=AsyncMock(),
+            )
+            for h in router.message.handlers:
+                passed, data = await h.check(msg, bot=worker.bot)
+                if passed:
+                    await h.call(msg, **data)
+                    return msg
+            raise AssertionError(f"Handler not found for message {text_val}")
+
+        async def dispatch_callback(cb_data: str):
+            cb = SimpleNamespace(
+                data=cb_data,
+                from_user=SimpleNamespace(id=666),
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=888),
+                    edit_text=AsyncMock(),
+                ),
+                answer=AsyncMock(),
+            )
+            for h in router.callback_query.handlers:
+                passed, data = await h.check(cb, bot=worker.bot)
+                if passed:
+                    await h.call(cb, **data)
+                    return cb
+            raise AssertionError(f"Handler not found for callback {cb_data}")
+
+        # 1. Нажатие «♻️ Поднять старые» сразу ставит скан /uk/my/clothes без выбора донора
+        msg1 = await dispatch_message(BTN_RELIST_OLD)
+        assert msg1.answer.await_count == 1
+        assert worker.enqueue_scan_my_items.await_count == 1
+
+        # Имитируем завершение сканирования колбэком on_complete_cb
+        scan_kwargs = worker.enqueue_scan_my_items.await_args.kwargs
+        on_complete_cb = scan_kwargs["on_complete_cb"]
+        await on_complete_cb(888, 666, {"ok": True, "items": my_items})
+        assert worker.bot.send_message.await_count == 1
+        assert len(relist_state.get(666)["categories"]) == 9
+
+        # 2. Пагинация категорий rcp:1 -> rcp:0 -> выбор категории rc:0 -> ручной выбор rl:man
+        await dispatch_callback("rcp:1")
+        assert relist_state.get(666)["cat_page"] == 1
+        await dispatch_callback("rcp:0")
+        await dispatch_callback("rc:0")
+        assert relist_state.get(666)["category_key"] == "women/verhnyaya-odezhda"
+
+        await dispatch_callback("rl:man")
+        await dispatch_callback("rmt:0")
+        await dispatch_callback("rmp:1")
+        await dispatch_callback("rmt:6")
+        assert relist_state.get(666)["selected_ids"] == ["5001", "5007"]
+
+        # 3. Запуск ручного перевыставления выбранных (rmgo)
+        await dispatch_callback("rmgo")
+        assert worker.enqueue_relist.await_count == 1
+        first_call = worker.enqueue_relist.await_args_list[0].kwargs
+        assert first_call["chat_id"] == 888
+        assert first_call["category_key"] == "women/verhnyaya-odezhda"
+        assert first_call["limit"] is None
+        assert first_call["item_ids"] == ["5001", "5007"]
+        assert len(first_call["my_items"]) == 16
+
+        # 4. Возврат rmback -> rl:back -> «Все категории» rc:all -> «10 самых старых» rl:10
+        await dispatch_callback("rmback")
+        await dispatch_callback("rl:back")
+        await dispatch_callback("rc:all")
+        assert relist_state.get(666)["category_key"] is None
+        await dispatch_callback("rl:10")
+        assert worker.enqueue_relist.await_count == 2
+        second_call = worker.enqueue_relist.await_args_list[1].kwargs
+        assert second_call["chat_id"] == 888
+        assert second_call["category_key"] is None
+        assert second_call["limit"] == 10
+        assert second_call["item_ids"] is None
+
+    asyncio.run(run_relist_callbacks())
+
+
+def test_fetch_my_item_live_stats_parses_uk_and_ru_html():
+    uk_html = (
+        "<div><span>Опубліковано&nbsp;14.11.2026</span>"
+        "<div><span>Подобається:</span><span class='likes-num'>12</span></div></div>"
+    )
+    ru_html = (
+        "<div><span>Опубликовано 03.09.2025</span>"
+        "<div><span>Нравится: </span> <span data-test='fav'>5</span></div></div>"
+    )
+
+    with patch(
+        "src.sync.pipeline_runner.requests.get",
+        return_value=SimpleNamespace(status_code=200, text=uk_html),
+    ):
+        uk_stats = fetch_my_item_live_stats("https://shafa.ua/uk/women/123-item")
+    assert uk_stats == {
+        "published_date": "14.11.2026",
+        "published_at": "2026-11-14",
+        "likes_count": 12,
+    }
+
+    with patch(
+        "src.sync.pipeline_runner.requests.get",
+        return_value=SimpleNamespace(status_code=200, text=ru_html),
+    ):
+        ru_stats = fetch_my_item_live_stats("/uk/women/456-item")
+    assert ru_stats == {
+        "published_date": "03.09.2025",
+        "published_at": "2025-09-03",
+        "likes_count": 5,
+    }
 

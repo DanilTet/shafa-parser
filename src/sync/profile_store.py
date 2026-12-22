@@ -556,6 +556,7 @@ class ProfileStore:
         my_item_id: str = None,
         my_image_hashes: list[str] = None,
         donor_state: str = None,
+        published_at: str = None,
     ):
         """Обновляет статус конкретного товара и опционально привязывает ссылку на опубликованный товар."""
         username = self._clean_username(username_or_url)
@@ -567,7 +568,10 @@ class ProfileStore:
             if donor_state is not None:
                 profile_data[item_id]["donor_state"] = donor_state
             if status == "published":
-                profile_data[item_id]["published_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                if published_at is not None and str(published_at).strip() != "":
+                    profile_data[item_id]["published_at"] = str(published_at).strip()
+                else:
+                    profile_data[item_id]["published_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 profile_data[item_id]["error"] = None
                 if my_item_url:
                     profile_data[item_id]["my_item_url"] = my_item_url
@@ -806,6 +810,237 @@ class ProfileStore:
 
         summary.sort(key=lambda rec: (-rec["count"], rec["category_label"]))
         return summary
+
+    def get_published_categories_summary(self, username_or_url: str) -> list[dict]:
+        """
+        Возвращает сводку категорий с количеством published-товаров (> 0),
+        отсортированную по убыванию количества (при равенстве — по названию).
+        """
+        username = self._clean_username(username_or_url)
+        profile_data = self.load_profile(username)
+
+        counts = {}
+        labels = {}
+        for item in profile_data.values():
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") != "published":
+                continue
+            cat_key = item.get("category_key")
+            if not cat_key:
+                cat_key = DEFAULT_CATEGORY_KEY
+            cat_label = item.get("category_label")
+            if not cat_label:
+                cat_label = format_category_label(cat_key)
+
+            if cat_key in counts:
+                counts[cat_key] += 1
+            else:
+                counts[cat_key] = 1
+                labels[cat_key] = cat_label
+
+        summary = []
+        for cat_key, cnt in counts.items():
+            if cnt > 0:
+                summary.append({
+                    "category_key": cat_key,
+                    "category_label": labels[cat_key],
+                    "count": cnt,
+                })
+
+        summary.sort(key=lambda rec: (-rec["count"], rec["category_label"]))
+        return summary
+
+    def _parse_published_at_sort_key(self, raw_published_at, item_id: str = "") -> tuple:
+        """
+        Возвращает ключ сортировки для поля published_at от самых старых к новым.
+        Записи без published_at (или с нераспознанной датой) получают приоритет 0 и считаются самыми старыми.
+        """
+        id_str = str(item_id or "")
+        if raw_published_at is None:
+            return (0, datetime.min, id_str)
+
+        raw_text = str(raw_published_at).strip()
+        if not raw_text:
+            return (0, datetime.min, id_str)
+
+        # Убираем возможный суффикс вроде " (автосверка)"
+        clean_text = raw_text
+        if " (" in clean_text:
+            clean_text = clean_text.split(" (", 1)[0].strip()
+
+        iso_candidate = clean_text
+        if iso_candidate.endswith("Z"):
+            iso_candidate = iso_candidate[:-1] + "+00:00"
+
+        parsed_dt = None
+        try:
+            parsed_dt = datetime.fromisoformat(iso_candidate)
+        except ValueError:
+            parsed_dt = None
+
+        if parsed_dt is None:
+            dt_match = re.match(
+                r"^(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)?)",
+                clean_text,
+            )
+            if dt_match:
+                try:
+                    parsed_dt = datetime.fromisoformat(dt_match.group(1))
+                except ValueError:
+                    parsed_dt = None
+
+        if parsed_dt is None:
+            return (0, datetime.min, id_str)
+
+        if parsed_dt.tzinfo is not None:
+            parsed_dt = parsed_dt.replace(tzinfo=None)
+
+        return (1, parsed_dt, id_str)
+
+    def get_oldest_published_items(
+        self,
+        username_or_url: str,
+        category_key: str = None,
+        limit: int = None,
+    ) -> list[dict]:
+        """
+        Возвращает published-товары профиля, отсортированные по published_at от самых старых к новым.
+        Записи без published_at считаются самыми старыми.
+        """
+        username = self._clean_username(username_or_url)
+        profile_data = self.load_profile(username)
+
+        filter_by_cat = False
+        target_key = None
+        if category_key is not None:
+            cleaned_key = str(category_key).strip().lower()
+            if cleaned_key and cleaned_key != "__all__":
+                filter_by_cat = True
+                target_key = cleaned_key
+
+        candidates = []
+        for entry_key, item in profile_data.items():
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") != "published":
+                continue
+            if filter_by_cat:
+                item_cat = str(item.get("category_key", "") or "").strip().lower()
+                if item_cat != target_key:
+                    continue
+
+            resolved_id = item.get("item_id")
+            if resolved_id is None or str(resolved_id).strip() == "":
+                resolved_id = entry_key
+
+            sort_key = self._parse_published_at_sort_key(
+                item.get("published_at"),
+                item_id=str(resolved_id),
+            )
+            candidates.append((sort_key, item))
+
+        candidates.sort(key=lambda pair: pair[0])
+
+        items = []
+        for _sort_key, item in candidates:
+            items.append(item)
+
+        if limit and limit > 0:
+            return items[:limit]
+        return items
+
+    def update_my_item_across_profiles(
+        self,
+        old_my_item_id: str,
+        new_my_item_id: str,
+        new_my_item_url: str,
+        published_at: str = None,
+        my_image_hashes: list[str] = None,
+    ) -> list[str]:
+        """
+        Ищет старый my_item_id во всех файлах data/sync_profiles/*.json и обновляет
+        my_item_id, my_item_url и published_at (ISO), чтобы «Аудит проданных» продолжал отслеживать товар.
+        Возвращает список имён обновлённых профилей.
+        """
+        if old_my_item_id is None:
+            return []
+        target_old_id = str(old_my_item_id).strip()
+        if not target_old_id:
+            return []
+
+        if published_at is not None and str(published_at).strip() != "":
+            resolved_pub_at = str(published_at).strip()
+        else:
+            resolved_pub_at = datetime.now().isoformat(timespec="seconds")
+
+        resolved_new_id = None
+        if new_my_item_id is not None and str(new_my_item_id).strip() != "":
+            resolved_new_id = str(new_my_item_id).strip()
+
+        updated_profiles = []
+        saved_profiles = self.get_saved_profiles()
+        for prof_name in saved_profiles:
+            profile_data = self.load_profile(prof_name)
+            changed = False
+            for entry in profile_data.values():
+                if not isinstance(entry, dict):
+                    continue
+                entry_my_id = entry.get("my_item_id")
+                if entry_my_id is None:
+                    continue
+                if str(entry_my_id).strip() != target_old_id:
+                    continue
+
+                if resolved_new_id is not None:
+                    entry["my_item_id"] = resolved_new_id
+                if new_my_item_url:
+                    entry["my_item_url"] = new_my_item_url
+                entry["published_at"] = resolved_pub_at
+                entry["status"] = "published"
+                entry["error"] = None
+                if my_image_hashes:
+                    entry["my_image_hashes"] = list(my_image_hashes)
+                changed = True
+
+            if changed:
+                self.save_profile(prof_name, profile_data)
+                updated_profiles.append(prof_name)
+                logger.info(
+                    f"🔄 Обновлена связка в профиле '{prof_name}.json': "
+                    f"мой #{target_old_id} ➔ #{resolved_new_id} ({new_my_item_url})"
+                )
+
+        return updated_profiles
+
+    def get_published_at_map_by_my_item_id(self) -> dict[str, str]:
+        """
+        Собирает словарь {my_item_id: published_at} по всем локальным профилям data/sync_profiles/*.json.
+        Используется как резервный источник даты публикации для списка моих объявлений.
+        """
+        result = {}
+        saved_profiles = self.get_saved_profiles()
+        for prof_name in saved_profiles:
+            raw_data = self._load_raw_profile_json(prof_name)
+            items_map, _donor_cache = self._split_raw_profile_data(raw_data)
+            for entry in items_map.values():
+                if not isinstance(entry, dict):
+                    continue
+                raw_my_id = entry.get("my_item_id")
+                if raw_my_id is None:
+                    continue
+                my_id_str = str(raw_my_id).strip()
+                if not my_id_str:
+                    continue
+                raw_pub = entry.get("published_at")
+                if raw_pub is None:
+                    continue
+                pub_str = str(raw_pub).strip()
+                if not pub_str:
+                    continue
+                if my_id_str not in result:
+                    result[my_id_str] = pub_str
+        return result
 
     def get_pending_items_by_category(
         self,

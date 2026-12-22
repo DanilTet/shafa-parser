@@ -68,6 +68,286 @@ from src.publisher.category_matcher import (
 )
 
 
+SHAFA_MY_CLOTHES_URL = "https://shafa.ua/uk/my/clothes"
+
+_ALREADY_INACTIVE_MARKERS = (
+    "сторінку не знайдено",
+    "страница не найдена",
+    "товар видалено",
+    "товар удален",
+    "товар неактивний",
+    "товар неактивен",
+    "знято з продажу",
+    "снято с продажи",
+    "оголошення неактивне",
+    "объявление неактивно",
+    "товар продано",
+    "товар продан",
+    "деактивовано",
+    "деактивировано",
+    "404",
+)
+
+_ACTIVATE_BUTTON_XPATH = (
+    "//button[contains(., 'Активувати') or contains(., 'Активировать') "
+    "or contains(., 'Опублікувати знову') or contains(., 'Опубликовать снова')]"
+)
+
+_DEACTIVATE_BUTTON_XPATHS = (
+    SELECTOR_DEACTIVATE_BTN_XPATH,
+    "//button[contains(., 'Деактивувати') or contains(., 'Деактивировать') "
+    "or contains(., 'Зняти з продажу') or contains(., 'Снять с продажи') "
+    "or contains(., 'Видалити') or contains(., 'Удалить')]",
+    "//a[contains(., 'Деактивувати') or contains(., 'Деактивировать') "
+    "or contains(., 'Зняти з продажу') or contains(., 'Снять с продажи')]",
+)
+
+_CONFIRM_MODAL_BUTTON_XPATH = (
+    "//*[@role='dialog' or contains(@class, 'modal') or contains(@class, 'popup')]"
+    "//button[contains(., 'Так') or contains(., 'Да') "
+    "or contains(., 'Підтвердити') or contains(., 'Подтвердить') "
+    "or contains(., 'Деактивувати') or contains(., 'Деактивировать') "
+    "or contains(., 'Видалити') or contains(., 'Удалить') "
+    "or contains(., 'Зняти') or contains(., 'Снять')]"
+)
+
+
+def _is_my_item_already_inactive(driver) -> bool:
+    """Проверяет, является ли открытое объявление уже снятым, проданным или удалённым (404)."""
+    if driver is None:
+        return False
+
+    try:
+        raw_title = driver.title
+        if isinstance(raw_title, str) and raw_title.strip():
+            low_title = raw_title.strip().lower()
+            for marker in _ALREADY_INACTIVE_MARKERS:
+                if marker in low_title:
+                    return True
+    except Exception:
+        pass
+
+    try:
+        activate_btns = driver.find_elements(By.XPATH, _ACTIVATE_BUTTON_XPATH)
+        if isinstance(activate_btns, (list, tuple)):
+            for btn in activate_btns:
+                try:
+                    if btn.is_displayed():
+                        return True
+                except Exception:
+                    continue
+    except Exception:
+        pass
+
+    try:
+        body_nodes = driver.find_elements(By.TAG_NAME, "body")
+        if isinstance(body_nodes, (list, tuple)) and len(body_nodes) > 0:
+            body_text = str(body_nodes[0].text or "").lower()
+            for marker in _ALREADY_INACTIVE_MARKERS:
+                if marker == "404":
+                    continue
+                if marker in body_text:
+                    return True
+    except Exception:
+        pass
+
+    return False
+
+
+def _find_visible_deactivate_button(search_root):
+    """Ищет видимую кнопку снятия/деактивации/удаления объявления в указанном корне DOM."""
+    for xpath in _DEACTIVATE_BUTTON_XPATHS:
+        try:
+            candidates = search_root.find_elements(By.XPATH, xpath)
+            if isinstance(candidates, (list, tuple)):
+                for btn in candidates:
+                    try:
+                        if btn.is_displayed():
+                            return btn
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+    return None
+
+
+def _click_deactivate_confirmation(driver, timeout: float = 3.0) -> bool:
+    """Если после нажатия «Деактивувати» открылась модалка подтверждения — нажимает кнопку подтверждения."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            confirm_btns = driver.find_elements(By.XPATH, _CONFIRM_MODAL_BUTTON_XPATH)
+            if isinstance(confirm_btns, (list, tuple)):
+                for btn in confirm_btns:
+                    try:
+                        if btn.is_displayed():
+                            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", btn)
+                            time.sleep(0.2)
+                            driver.execute_script("arguments[0].click();", btn)
+                            return True
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        time.sleep(0.3)
+    return False
+
+
+def _wait_for_deactivation_confirmed(driver, initial_url: str, timeout: float = 6.0) -> bool:
+    """Аккуратно ожидает подтверждения снятия/удаления объявления на Shafa.ua."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _is_my_item_already_inactive(driver):
+            return True
+
+        try:
+            cur_url = str(driver.current_url or "").strip().lower()
+            if cur_url and "/my/clothes" in cur_url and "/my/clothes" not in str(initial_url or "").lower():
+                return True
+        except Exception:
+            pass
+
+        still_btn = _find_visible_deactivate_button(driver)
+        if still_btn is None:
+            return True
+
+        time.sleep(0.4)
+
+    return False
+
+
+def deactivate_my_item(driver, my_item_id: str = None, my_item_url: str = None) -> bool:
+    """
+    Открывает своё объявление (или кабинет /uk/my/clothes) и снимает/удаляет товар
+    с аккуратным ожиданием подтверждения и обработкой случая, если товар уже снят/удалён.
+    Возвращает True при успешном снятии (или если товар уже снят/удалён), иначе False.
+    """
+    if driver is None:
+        logger.warning("deactivate_my_item: driver отсутствует, снятие невозможно.")
+        return False
+
+    item_id_str = ""
+    if my_item_id is not None:
+        item_id_str = str(my_item_id).strip()
+
+    target_url = ""
+    if my_item_url is not None:
+        target_url = str(my_item_url).strip()
+
+    if not target_url and item_id_str:
+        target_url = SHAFA_PRODUCT_SHORT_URL_TEMPLATE.format(item_id=item_id_str)
+
+    if not target_url and not item_id_str:
+        logger.warning("deactivate_my_item: не указаны ни my_item_id, ни my_item_url.")
+        return False
+
+    original_handle = None
+    opened_new_tab = False
+    try:
+        handles_before = driver.window_handles
+        if isinstance(handles_before, (list, tuple)) and len(handles_before) > 0:
+            original_handle = driver.current_window_handle
+            driver.execute_script("window.open('about:blank', '_blank');")
+            handles_after = driver.window_handles
+            if isinstance(handles_after, (list, tuple)) and len(handles_after) > len(handles_before):
+                driver.switch_to.window(handles_after[-1])
+                opened_new_tab = True
+    except Exception:
+        opened_new_tab = False
+
+    try:
+        # 1. Пробуем открыть карточку своего объявления напрямую
+        if target_url:
+            logger.info(f"Переход на своё объявление для снятия: {target_url}")
+            driver.get(target_url)
+            time.sleep(2.0)
+
+            cur_url_low = str(getattr(driver, "current_url", "") or "").lower()
+            if "/login" in cur_url_low or "/signup" in cur_url_low:
+                logger.error("deactivate_my_item: потеряна авторизация (редирект на страницу входа).")
+                return False
+
+            if _is_my_item_already_inactive(driver):
+                logger.info(f"ℹ️ Объявление #{item_id_str or target_url} уже снято или удалено.")
+                return True
+
+            deactivate_btn = _find_visible_deactivate_button(driver)
+            if deactivate_btn is not None:
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", deactivate_btn)
+                time.sleep(0.3)
+                driver.execute_script("arguments[0].click();", deactivate_btn)
+                _click_deactivate_confirmation(driver, timeout=3.0)
+                confirmed = _wait_for_deactivation_confirmed(driver, target_url, timeout=6.0)
+                if confirmed:
+                    logger.info(f"✅ Своё объявление #{item_id_str or target_url} успешно снято с продажи.")
+                else:
+                    logger.info(f"✅ Команда снятия для #{item_id_str or target_url} отправлена.")
+                return True
+
+        # 2. Резервный путь через личный кабинет /uk/my/clothes
+        logger.info(f"Поиск объявления #{item_id_str} в личном кабинете {SHAFA_MY_CLOTHES_URL}...")
+        driver.get(SHAFA_MY_CLOTHES_URL)
+        time.sleep(2.5)
+
+        cabinet_url_low = str(getattr(driver, "current_url", "") or "").lower()
+        if "/login" in cabinet_url_low or "/signup" in cabinet_url_low:
+            logger.error("deactivate_my_item: требуется авторизация для доступа к /uk/my/clothes.")
+            return False
+
+        card_link = None
+        if item_id_str:
+            link_xpath = (
+                f"//a[contains(@href, '/{item_id_str}-') or contains(@href, '/p/{item_id_str}')]"
+            )
+            found_links = driver.find_elements(By.XPATH, link_xpath)
+            if isinstance(found_links, (list, tuple)) and len(found_links) > 0:
+                card_link = found_links[0]
+
+        if card_link is None:
+            logger.info(
+                f"ℹ️ Объявление #{item_id_str or target_url} не найдено среди активных в /uk/my/clothes "
+                "(вероятно, уже снято или удалено)."
+            )
+            return True
+
+        card_btn = None
+        for ancestor_level in (2, 3, 4, 5):
+            try:
+                container = card_link.find_element(By.XPATH, f"./ancestor::div[{ancestor_level}]")
+                card_btn = _find_visible_deactivate_button(container)
+                if card_btn is not None:
+                    break
+            except Exception:
+                continue
+
+        if card_btn is not None:
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", card_btn)
+            time.sleep(0.3)
+            driver.execute_script("arguments[0].click();", card_btn)
+            _click_deactivate_confirmation(driver, timeout=3.0)
+            _wait_for_deactivation_confirmed(driver, SHAFA_MY_CLOTHES_URL, timeout=6.0)
+            logger.info(f"✅ Объявление #{item_id_str} снято через личный кабинет /uk/my/clothes.")
+            return True
+
+        logger.warning(f"⚠️ Не найдена кнопка снятия для объявления #{item_id_str} ни на карточке, ни в кабинете.")
+        return False
+
+    except Exception as err:
+        logger.error(f"❌ Ошибка при снятии своего объявления ({my_item_id or my_item_url}): {err}")
+        return False
+    finally:
+        if opened_new_tab:
+            try:
+                driver.close()
+            except Exception:
+                pass
+            if original_handle is not None:
+                try:
+                    driver.switch_to.window(original_handle)
+                except Exception:
+                    pass
+
+
 def is_valid_published_product_url(url: str | None) -> bool:
     """Проверяет, что URL является финальной страницей созданного товара на Shafa."""
     if not url:
@@ -1589,6 +1869,40 @@ class ShafaPoster:
                 time.sleep(0.5)
         except Exception as e:
             logger.error(f"Ошибка при заполнении ключевых слов: {e}")
+
+    def deactivate_my_item(self, driver=None, my_item_id: str = None, my_item_url: str = None) -> bool:
+        """
+        Снимает своё опубликованное объявление: в API-режиме (при driver=None) сначала пробует GraphQL API,
+        а при переданном driver или откате использует Selenium-функцию deactivate_my_item().
+        """
+        target_url = ""
+        if my_item_url is not None:
+            target_url = str(my_item_url).strip()
+        if not target_url and my_item_id is not None and str(my_item_id).strip():
+            target_url = SHAFA_PRODUCT_SHORT_URL_TEMPLATE.format(item_id=str(my_item_id).strip())
+
+        if driver is None and target_url and getattr(self, "publisher_mode", "selenium") == "api":
+            try:
+                api_poster = self._get_api_poster()
+                self._sync_api_cookies_if_needed(force=False)
+                if api_poster.deactivate_by_url(target_url):
+                    logger.info(f"✅ [API] Своё объявление ({my_item_id or target_url}) снято через GraphQL API.")
+                    return True
+            except Exception as err:
+                logger.warning(
+                    f"[API] Не удалось снять своё объявление через API ({err}), переключаюсь на Selenium..."
+                )
+
+        active_driver = driver
+        if active_driver is None:
+            self._ensure_browser_started()
+            active_driver = self.driver
+
+        return deactivate_my_item(
+            active_driver,
+            my_item_id=my_item_id,
+            my_item_url=my_item_url,
+        )
 
     def deactivate_original(self, original_url: str):
         if not original_url:

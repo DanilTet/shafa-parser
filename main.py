@@ -1,3 +1,5 @@
+import concurrent.futures
+import io
 import threading
 import logging
 import time
@@ -6,6 +8,8 @@ import webbrowser
 import tkinter as tk
 import tkinter.messagebox as messagebox
 import customtkinter as ctk
+import requests
+from PIL import Image
 
 from src.config import (
     CHROME_WORKER_LOCK_PATH,
@@ -20,7 +24,13 @@ from src.utils.lock_utils import InterProcessFileLock
 from src.browser.manager import BrowserManager
 from src.scraper.parser import ShafaParser
 from src.scraper.profile_scanner import ProfileScanner
-from src.sync.pipeline_runner import PipelineRunner
+from src.sync.pipeline_runner import (
+    PipelineRunner,
+    fetch_my_item_live_stats,
+    filter_my_active_items,
+    format_short_published_date,
+    summarize_my_active_categories,
+)
 from src.sync.profile_store import ProfileStore
 from src.sync.sold_checker import SoldChecker
 from src.publisher.poster import ShafaPoster
@@ -69,6 +79,18 @@ class ShafaApp(ctk.CTk):
         self.profile_scanner = ProfileScanner()
         self.sold_checker = SoldChecker(self.profile_store, self.profile_scanner)
         self.audit_results = []
+        self.my_active_items = []
+        self.relist_selected_ids = set()
+        self.relist_current_page = 0
+        self.relist_items_per_page = 50
+        self.relist_item_vars = {}
+        self.relist_thumb_cache = {}
+        self.relist_thumb_executor = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+        self.relist_placeholder_image = self._create_relist_placeholder_image()
+        self.relist_render_generation = 0
+        self.relist_live_stats_cache = {}
+        self.relist_live_stats_executor = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+        self.relist_session_cookies = {}
 
         # Настройка главной сетки
         self.grid_columnconfigure(0, weight=1)
@@ -88,11 +110,13 @@ class ShafaApp(ctk.CTk):
         self.tab_manual = self.tabview.add("📋 Парсинг по ссылкам")
         self.tab_sync = self.tabview.add("🔄 Синхронизация профилей")
         self.tab_audit = self.tabview.add("🔍 Аудит проданных")
+        self.tab_relist = self.tabview.add("♻️ Поднять старые")
 
         # Инициализация интерфейса всех вкладок
         self._setup_manual_tab()
         self._setup_sync_tab()
         self._setup_audit_tab()
+        self._setup_relist_tab()
 
         # --- ОБЩИЙ БЛОК ЛОГОВ ---
         self.log_frame = ctk.CTkFrame(self)
@@ -126,6 +150,18 @@ class ShafaApp(ctk.CTk):
 
     def on_app_closing(self):
         """Корректно закрывает собственный экземпляр браузера при выходе из приложения."""
+        thumb_executor = self.__dict__.get("relist_thumb_executor")
+        if thumb_executor is not None:
+            try:
+                thumb_executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        stats_executor = self.__dict__.get("relist_live_stats_executor")
+        if stats_executor is not None:
+            try:
+                stats_executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
         active_browser = self.__dict__.get("active_browser")
         if active_browser is not None:
             active_browser.close()
@@ -522,6 +558,905 @@ class ShafaApp(ctk.CTk):
             text_color="gray", font=("Arial", 12)
         )
         self.audit_placeholder.pack(pady=40)
+
+    # =========================================================================
+    # ВКЛАДКА 4: ПОДНЯТЬ СТАРЫЕ ТОВАРЫ (МОЙ КАБИНЕТ /uk/my/clothes)
+    # =========================================================================
+    def _setup_relist_tab(self):
+        tab = self.tab_relist
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(3, weight=1)
+
+        # 1. Панель управления: загрузка, категория, поиск, быстрый выбор и запуск
+        self.relist_control_frame = ctk.CTkFrame(tab)
+        self.relist_control_frame.grid(row=0, column=0, padx=5, pady=(5, 3), sticky="ew")
+        self.relist_control_frame.grid_columnconfigure(1, weight=1)
+
+        # Строка 0: Загрузка + Категория + Скрытый режим
+        top_row = ctk.CTkFrame(self.relist_control_frame, fg_color="transparent")
+        top_row.grid(row=0, column=0, columnspan=4, padx=8, pady=(6, 4), sticky="ew")
+
+        self.relist_load_button = ctk.CTkButton(
+            top_row,
+            text="🔄 Загрузить мои товары",
+            command=self.start_load_my_items,
+            fg_color="#1f77b4",
+            hover_color="#145a86",
+            text_color="white",
+            font=("Arial", 12, "bold"),
+            width=190,
+        )
+        self.relist_load_button.pack(side="left", padx=(0, 10))
+
+        relist_cat_lbl = ctk.CTkLabel(
+            top_row, text="Категория:", font=("Arial", 12, "bold")
+        )
+        relist_cat_lbl.pack(side="left", padx=(4, 4))
+
+        self.relist_category_key_map = {"Все категории": None}
+        self.relist_category_menu = ctk.CTkOptionMenu(
+            top_row,
+            values=["Все категории"],
+            command=self.on_relist_category_changed,
+            width=240,
+        )
+        self.relist_category_menu.set("Все категории")
+        self.relist_category_menu.pack(side="left", padx=(0, 12))
+
+        self.relist_hidden_var = ctk.BooleanVar(value=True)
+        self.relist_hidden_cb = ctk.CTkCheckBox(
+            top_row,
+            text="Скрытый режим",
+            variable=self.relist_hidden_var,
+        )
+        self.relist_hidden_cb.pack(side="left", padx=4)
+
+        # Строка 1: Поиск + Быстрый выбор + Счётчик
+        search_row = ctk.CTkFrame(self.relist_control_frame, fg_color="transparent")
+        search_row.grid(row=1, column=0, columnspan=4, padx=8, pady=(2, 4), sticky="ew")
+
+        self.relist_search_entry = ctk.CTkEntry(
+            search_row,
+            placeholder_text="Поиск по названию / ID...",
+            width=240,
+        )
+        self.relist_search_entry.pack(side="left", padx=(0, 8))
+        self.relist_search_entry.bind("<KeyRelease>", self.on_relist_search_changed)
+
+        self.relist_select5_btn = ctk.CTkButton(
+            search_row,
+            text="Выбрать 5 старых",
+            command=lambda: self.select_oldest_relist_items(5),
+            fg_color="#3b5998",
+            hover_color="#2d4373",
+            text_color="white",
+            width=125,
+            height=28,
+        )
+        self.relist_select5_btn.pack(side="left", padx=(0, 6))
+
+        self.relist_select10_btn = ctk.CTkButton(
+            search_row,
+            text="Выбрать 10 старых",
+            command=lambda: self.select_oldest_relist_items(10),
+            fg_color="#3b5998",
+            hover_color="#2d4373",
+            text_color="white",
+            width=135,
+            height=28,
+        )
+        self.relist_select10_btn.pack(side="left", padx=(0, 6))
+
+        self.relist_clear_sel_btn = ctk.CTkButton(
+            search_row,
+            text="Снять выбор",
+            command=self.clear_relist_selection,
+            fg_color="#555555",
+            hover_color="#3a3a3a",
+            text_color="white",
+            width=105,
+            height=28,
+        )
+        self.relist_clear_sel_btn.pack(side="left", padx=(0, 10))
+
+        self.relist_selected_count_label = ctk.CTkLabel(
+            search_row,
+            text="Выбрано: 0 шт.",
+            font=("Arial", 12, "bold"),
+            text_color="#2ecc71",
+        )
+        self.relist_selected_count_label.pack(side="left", padx=4)
+
+        # Строка 2: Запуск и остановка
+        relist_btn_frame = ctk.CTkFrame(self.relist_control_frame, fg_color="transparent")
+        relist_btn_frame.grid(row=2, column=0, columnspan=4, padx=8, pady=(2, 6), sticky="ew")
+
+        self.relist_start_button = ctk.CTkButton(
+            relist_btn_frame,
+            text="♻️ Поднять старые товары",
+            command=self.start_profile_relist,
+            fg_color="#2eb82e",
+            hover_color="#208020",
+            text_color="white",
+            font=("Arial", 12, "bold"),
+            width=210,
+        )
+        self.relist_start_button.pack(side="left", padx=(0, 10))
+
+        self.relist_stop_button = ctk.CTkButton(
+            relist_btn_frame,
+            text="⏹️ Остановить",
+            command=self.stop_pipeline,
+            fg_color="#d32f2f",
+            hover_color="#c2185b",
+            text_color="white",
+            state="disabled",
+            width=140,
+        )
+        self.relist_stop_button.pack(side="left", padx=5)
+
+        # 2. Прогресс и статус
+        self.relist_progress_frame = ctk.CTkFrame(tab)
+        self.relist_progress_frame.grid(row=1, column=0, padx=5, pady=3, sticky="ew")
+
+        self.relist_progress_bar = ctk.CTkProgressBar(self.relist_progress_frame)
+        self.relist_progress_bar.pack(fill="x", padx=10, pady=(6, 3))
+        self.relist_progress_bar.set(0)
+
+        self.relist_status_label = ctk.CTkLabel(
+            self.relist_progress_frame,
+            text="Нажмите «🔄 Загрузить мои товары» для сканирования /uk/my/clothes.",
+        )
+        self.relist_status_label.pack(side="left", padx=10, pady=(0, 5))
+
+        # 3. Панель пагинации списка
+        self.relist_pagination_frame = ctk.CTkFrame(tab)
+        self.relist_pagination_frame.grid(row=2, column=0, padx=5, pady=(3, 2), sticky="ew")
+
+        self.relist_prev_page_btn = ctk.CTkButton(
+            self.relist_pagination_frame,
+            text="◀️ Пред.",
+            command=self.prev_relist_page,
+            width=80,
+            height=26,
+            state="disabled",
+        )
+        self.relist_prev_page_btn.pack(side="left", padx=(8, 6), pady=4)
+
+        self.relist_page_label = ctk.CTkLabel(
+            self.relist_pagination_frame,
+            text="Стр. 1/1 (товаров: 0)",
+            font=("Arial", 11),
+        )
+        self.relist_page_label.pack(side="left", padx=6, pady=4)
+
+        self.relist_next_page_btn = ctk.CTkButton(
+            self.relist_pagination_frame,
+            text="След. ▶️",
+            command=self.next_relist_page,
+            width=80,
+            height=26,
+            state="disabled",
+        )
+        self.relist_next_page_btn.pack(side="left", padx=6, pady=4)
+
+        # 4. Прокручиваемый список моих активных объявлений
+        self.relist_items_scroll = ctk.CTkScrollableFrame(
+            tab,
+            height=240,
+            label_text="Мои активные объявления (от самых старых к новым)",
+        )
+        self.relist_items_scroll.grid(row=3, column=0, padx=5, pady=(2, 5), sticky="nsew")
+        self.relist_items_scroll.grid_columnconfigure(0, weight=1)
+
+        placeholder = ctk.CTkLabel(
+            self.relist_items_scroll,
+            text="Здесь появится список ваших активных объявлений после нажатия «🔄 Загрузить мои товары».",
+            text_color="gray",
+            font=("Arial", 12),
+        )
+        placeholder.pack(pady=40)
+
+    def get_selected_relist_category_key(self) -> str | None:
+        selected_label = self.relist_category_menu.get()
+        return self.relist_category_key_map.get(selected_label, None)
+
+    def _get_filtered_relist_items(self) -> list[dict]:
+        """Возвращает список моих товаров, отфильтрованных по категории и строке поиска (от старых к новым)."""
+        if not self.my_active_items:
+            return []
+
+        category_key = self.get_selected_relist_category_key()
+        cat_items = filter_my_active_items(self.my_active_items, category_key=category_key)
+
+        query = self.relist_search_entry.get().strip().lower()
+        if not query:
+            return cat_items
+
+        matched = []
+        for item in cat_items:
+            title_low = str(item.get("title", "") or "").lower()
+            id_low = str(item.get("item_id", "") or "").lower()
+            if query in title_low or query in id_low:
+                matched.append(item)
+        return matched
+
+    def _update_relist_selected_counter(self):
+        count = len(self.relist_selected_ids)
+        self.relist_selected_count_label.configure(text=f"Выбрано: {count} шт.")
+
+    def _create_relist_placeholder_image(self):
+        """Создаёт аккуратную 48x48 заглушку для мини-превью товара на время загрузки."""
+        pil_placeholder = Image.new("RGB", (48, 48), (45, 50, 60))
+        return ctk.CTkImage(
+            light_image=pil_placeholder,
+            dark_image=pil_placeholder,
+            size=(48, 48),
+        )
+
+    def _schedule_relist_thumbnail_load(
+        self,
+        item_id: str,
+        image_url: str,
+        thumb_label,
+        generation: int,
+    ):
+        """Асинхронно загружает мини-превью 48x48 в фоновом потоке и обновляет виджет через self.after."""
+        if not image_url or not item_id:
+            return
+
+        def _download_worker():
+            try:
+                resp = requests.get(image_url, timeout=8)
+                if resp.status_code != 200 or not resp.content:
+                    return
+                raw_img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+                width, height = raw_img.size
+                if width > 0 and height > 0:
+                    side = min(width, height)
+                    left = (width - side) // 2
+                    top = (height - side) // 2
+                    cropped = raw_img.crop((left, top, left + side, top + side))
+                    pil_thumb = cropped.resize((48, 48))
+                else:
+                    pil_thumb = raw_img.resize((48, 48))
+            except Exception:
+                return
+
+            def _apply_on_ui(img_obj=pil_thumb):
+                try:
+                    ctk_img = ctk.CTkImage(
+                        light_image=img_obj,
+                        dark_image=img_obj,
+                        size=(48, 48),
+                    )
+                    self.relist_thumb_cache[item_id] = ctk_img
+                    if generation != self.relist_render_generation:
+                        return
+                    if thumb_label.winfo_exists():
+                        thumb_label.configure(image=ctk_img)
+                except (RuntimeError, tk.TclError):
+                    pass
+
+            try:
+                self.after(0, _apply_on_ui)
+            except (RuntimeError, tk.TclError):
+                pass
+
+        try:
+            self.relist_thumb_executor.submit(_download_worker)
+        except Exception:
+            pass
+
+    def _schedule_relist_live_stats_load(
+        self,
+        item: dict,
+        full_url: str,
+        text_label,
+        generation: int,
+    ):
+        """
+        Асинхронно подгружает реальную дату публикации и лайки с HTML карточки товара
+        в фоновом ThreadPoolExecutor, кэширует по item_id и обновляет текст строки через self.after.
+        """
+        item_id = str(item.get("item_id", "") or "").strip()
+        if not item_id or not full_url:
+            return
+
+        cookies_copy = dict(self.relist_session_cookies)
+
+        def _fetch_worker():
+            stats = fetch_my_item_live_stats(full_url, cookies=cookies_copy, timeout=8.0)
+
+            def _apply_stats_on_ui(fetched=stats):
+                self.relist_live_stats_cache[item_id] = fetched
+                if fetched.get("published_date"):
+                    item["published_date"] = fetched["published_date"]
+                if fetched.get("published_at"):
+                    item["published_at"] = fetched["published_at"]
+                if fetched.get("likes_count") is not None:
+                    item["likes_count"] = fetched["likes_count"]
+
+                if generation != self.relist_render_generation:
+                    return
+                try:
+                    if text_label.winfo_exists():
+                        updated_text = self._format_relist_item_checkbox_text(item)
+                        text_label.configure(text=updated_text)
+                except (RuntimeError, tk.TclError):
+                    pass
+
+            try:
+                self.after(0, _apply_stats_on_ui)
+            except (RuntimeError, tk.TclError):
+                pass
+
+        try:
+            self.relist_live_stats_executor.submit(_fetch_worker)
+        except Exception:
+            pass
+
+    def _build_full_shafa_item_url(self, raw_url: str, item_id: str = "") -> str:
+        """Гарантирует полный URL вида https://shafa.ua/... для надёжного открытия в браузере."""
+        cleaned = str(raw_url or "").strip()
+        if cleaned:
+            if cleaned.startswith("http://") or cleaned.startswith("https://"):
+                return cleaned
+            if cleaned.startswith("/"):
+                return "https://shafa.ua" + cleaned
+            return "https://shafa.ua/" + cleaned.lstrip("/")
+
+        clean_id = str(item_id or "").strip()
+        if clean_id:
+            return f"https://shafa.ua/uk/p/{clean_id}"
+        return ""
+
+    def _format_relist_item_checkbox_text(self, item: dict) -> str:
+        item_id = str(item.get("item_id", "") or "").strip()
+        raw_title = str(item.get("title", "") or "").strip()
+        if not raw_title:
+            raw_title = f"Товар #{item_id}"
+        if len(raw_title) > 50:
+            raw_title = raw_title[:49] + "…"
+
+        raw_price = item.get("price")
+        price_str = ""
+        if raw_price is not None:
+            cleaned_price = str(raw_price).strip()
+            if cleaned_price:
+                if "грн" in cleaned_price.lower():
+                    price_str = cleaned_price
+                else:
+                    price_str = f"{cleaned_price} грн"
+
+        likes_count = item.get("likes_count")
+        if likes_count is not None:
+            likes_part = f"❤️ {likes_count}"
+        else:
+            likes_part = "❤️ —"
+
+        short_date = str(item.get("published_date", "") or "").strip()
+        if not short_date:
+            short_date = format_short_published_date(item.get("published_at"))
+
+        if short_date:
+            date_part = f"📅 {short_date}"
+        else:
+            date_part = "📅 —"
+
+        parts = [raw_title]
+        if price_str:
+            parts.append(price_str)
+        parts.append(likes_part)
+        parts.append(f"{date_part} [#{item_id}]")
+        return " • ".join(parts)
+
+    def render_relist_items_list(self):
+        """Отрисовывает текущую страницу отфильтрованного списка товаров с чекбоксами, превью 48x48 и кнопками 🔗."""
+        self.relist_render_generation += 1
+        current_gen = self.relist_render_generation
+
+        for widget in self.relist_items_scroll.winfo_children():
+            widget.destroy()
+        self.relist_item_vars = {}
+
+        filtered = self._get_filtered_relist_items()
+        total_count = len(filtered)
+        per_page = self.relist_items_per_page
+
+        if total_count == 0:
+            self.relist_current_page = 0
+            self.relist_page_label.configure(text="Стр. 1/1 (товаров: 0)")
+            self.relist_prev_page_btn.configure(state="disabled")
+            self.relist_next_page_btn.configure(state="disabled")
+
+            if self.my_active_items:
+                empty_msg = "По выбранной категории и запросу поиска ничего не найдено."
+            else:
+                empty_msg = "Здесь появится список ваших активных объявлений после нажатия «🔄 Загрузить мои товары»."
+
+            lbl = ctk.CTkLabel(
+                self.relist_items_scroll,
+                text=empty_msg,
+                text_color="gray",
+                font=("Arial", 12),
+            )
+            lbl.pack(pady=35)
+            self._update_relist_selected_counter()
+            return
+
+        total_pages = (total_count + per_page - 1) // per_page
+        if self.relist_current_page < 0:
+            self.relist_current_page = 0
+        if self.relist_current_page >= total_pages:
+            self.relist_current_page = total_pages - 1
+
+        start_idx = self.relist_current_page * per_page
+        end_idx = start_idx + per_page
+        if end_idx > total_count:
+            end_idx = total_count
+
+        self.relist_page_label.configure(
+            text=f"Стр. {self.relist_current_page + 1}/{total_pages} (показано {start_idx + 1}–{end_idx} из {total_count})"
+        )
+        if self.relist_current_page > 0:
+            self.relist_prev_page_btn.configure(state="normal")
+        else:
+            self.relist_prev_page_btn.configure(state="disabled")
+
+        if self.relist_current_page < total_pages - 1:
+            self.relist_next_page_btn.configure(state="normal")
+        else:
+            self.relist_next_page_btn.configure(state="disabled")
+
+        for idx in range(start_idx, end_idx):
+            item = filtered[idx]
+            item_id = str(item.get("item_id", "") or "").strip()
+            item_url = str(item.get("url", "") or "").strip()
+            image_url = str(item.get("image_url", "") or "").strip()
+            full_url = self._build_full_shafa_item_url(item_url, item_id=item_id)
+
+            cached_live = self.relist_live_stats_cache.get(item_id)
+            if isinstance(cached_live, dict):
+                if cached_live.get("published_date"):
+                    item["published_date"] = cached_live["published_date"]
+                if cached_live.get("published_at"):
+                    item["published_at"] = cached_live["published_at"]
+                if cached_live.get("likes_count") is not None:
+                    item["likes_count"] = cached_live["likes_count"]
+
+            row_text = self._format_relist_item_checkbox_text(item)
+
+            row_frame = ctk.CTkFrame(self.relist_items_scroll, fg_color="transparent")
+            row_frame.pack(fill="x", padx=4, pady=3)
+
+            is_checked = item_id in self.relist_selected_ids
+            cb_var = ctk.BooleanVar(value=is_checked)
+            self.relist_item_vars[item_id] = cb_var
+
+            cb = ctk.CTkCheckBox(
+                row_frame,
+                text="",
+                variable=cb_var,
+                width=24,
+                command=lambda iid=item_id, v=cb_var: self.on_relist_item_toggled(iid, v),
+            )
+            cb.pack(side="left", padx=(2, 6))
+
+            cached_thumb = self.relist_thumb_cache.get(item_id)
+            if cached_thumb is not None:
+                initial_thumb = cached_thumb
+            else:
+                initial_thumb = self.relist_placeholder_image
+
+            thumb_lbl = ctk.CTkLabel(
+                row_frame,
+                text="",
+                image=initial_thumb,
+                width=48,
+                height=48,
+            )
+            thumb_lbl.pack(side="left", padx=(0, 8))
+
+            text_lbl = ctk.CTkLabel(
+                row_frame,
+                text=row_text,
+                anchor="w",
+                justify="left",
+                font=("Arial", 12),
+            )
+            text_lbl.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+            def _toggle_from_row(_event, iid=item_id, v=cb_var):
+                v.set(not v.get())
+                self.on_relist_item_toggled(iid, v)
+
+            thumb_lbl.bind("<Button-1>", _toggle_from_row)
+            text_lbl.bind("<Button-1>", _toggle_from_row)
+
+            if cached_thumb is None and image_url:
+                self._schedule_relist_thumbnail_load(
+                    item_id=item_id,
+                    image_url=image_url,
+                    thumb_label=thumb_lbl,
+                    generation=current_gen,
+                )
+
+            if cached_live is None and full_url:
+                self._schedule_relist_live_stats_load(
+                    item=item,
+                    full_url=full_url,
+                    text_label=text_lbl,
+                    generation=current_gen,
+                )
+
+            if full_url:
+                link_btn = ctk.CTkButton(
+                    row_frame,
+                    text="🔗 Открыть",
+                    command=lambda u=full_url: webbrowser.open(u),
+                    width=96,
+                    height=28,
+                    fg_color="#1f77b4",
+                    hover_color="#145a86",
+                    text_color="white",
+                    font=("Arial", 11, "bold"),
+                )
+                link_btn.pack(side="right", padx=(4, 4))
+
+        self._update_relist_selected_counter()
+
+    def on_relist_item_toggled(self, item_id: str, cb_var: ctk.BooleanVar):
+        if cb_var.get():
+            self.relist_selected_ids.add(item_id)
+        else:
+            if item_id in self.relist_selected_ids:
+                self.relist_selected_ids.remove(item_id)
+        self._update_relist_selected_counter()
+
+    def on_relist_category_changed(self, _choice):
+        self.relist_current_page = 0
+        self.render_relist_items_list()
+
+    def on_relist_search_changed(self, _event=None):
+        self.relist_current_page = 0
+        self.render_relist_items_list()
+
+    def prev_relist_page(self):
+        if self.relist_current_page > 0:
+            self.relist_current_page -= 1
+            self.render_relist_items_list()
+
+    def next_relist_page(self):
+        self.relist_current_page += 1
+        self.render_relist_items_list()
+
+    def select_oldest_relist_items(self, count: int):
+        """Отмечает первые count самых старых товаров из текущего отфильтрованного списка."""
+        filtered = self._get_filtered_relist_items()
+        if not filtered:
+            return
+
+        added = 0
+        for item in filtered:
+            if added >= count:
+                break
+            item_id = str(item.get("item_id", "") or "").strip()
+            if item_id:
+                self.relist_selected_ids.add(item_id)
+                added += 1
+
+        for iid, cb_var in self.relist_item_vars.items():
+            cb_var.set(iid in self.relist_selected_ids)
+        self._update_relist_selected_counter()
+
+    def clear_relist_selection(self):
+        """Снимает все отметки чекбоксов."""
+        self.relist_selected_ids.clear()
+        for cb_var in self.relist_item_vars.values():
+            cb_var.set(False)
+        self._update_relist_selected_counter()
+
+    def refresh_relist_categories_dropdown(self, items: list[dict], preserve_selection: bool = False):
+        prev_key = None
+        if preserve_selection:
+            prev_key = self.get_selected_relist_category_key()
+
+        summary = summarize_my_active_categories(items)
+
+        total_active = 0
+        for cat in summary:
+            total_active += int(cat.get("count", 0))
+
+        if total_active > 0:
+            all_label = f"Все категории (всего {total_active})"
+        else:
+            all_label = "Все категории"
+
+        options = [all_label]
+        key_map = {all_label: None}
+        restored_label = all_label
+
+        for cat in summary:
+            cat_key = cat.get("category_key")
+            cat_label = str(cat.get("category_label", "Інше"))
+            cat_count = int(cat.get("count", 0))
+            option_text = f"{cat_label} ({cat_count} шт.)"
+            options.append(option_text)
+            key_map[option_text] = cat_key
+            if preserve_selection and prev_key is not None and cat_key == prev_key:
+                restored_label = option_text
+
+        self.relist_category_key_map = key_map
+        self.relist_category_menu.configure(values=options)
+        self.relist_category_menu.set(restored_label)
+
+    def start_load_my_items(self):
+        if self.is_running:
+            messagebox.showwarning("Внимание", "Конвейер уже выполняется!")
+            return
+
+        self.is_running = True
+        self.relist_load_button.configure(state="disabled")
+        self.relist_start_button.configure(state="disabled")
+        self.relist_status_label.configure(text="⏳ Сканирование ваших активных объявлений (/uk/my/clothes)...")
+
+        hidden_flag = self.relist_hidden_var.get()
+        use_secondary_flag = self.secondary_monitor_var.get()
+        threading.Thread(
+            target=self._run_load_my_items_thread,
+            args=(use_secondary_flag, hidden_flag),
+            daemon=True,
+        ).start()
+
+    def _run_load_my_items_thread(self, use_secondary_flag: bool, hidden_flag: bool):
+        browser = None
+        worker_lock = InterProcessFileLock(CHROME_WORKER_LOCK_PATH)
+        prevent_sleep()
+        try:
+            if not worker_lock.acquire(blocking=False):
+                msg = "⚠️ Профиль Chrome занят фоновой задачей (Telegram-ботом). Подождите завершения."
+                logger.warning(msg)
+                self.after(0, lambda m=msg: self.relist_status_label.configure(text=m))
+                return
+
+            self._cleanup_closed_browser()
+            browser = BrowserManager(
+                use_secondary_monitor=use_secondary_flag,
+                hidden_mode=hidden_flag,
+            )
+            runner = PipelineRunner(
+                browser=browser,
+                poster=None,
+                parser=None,
+                profile_store=self.profile_store,
+                profile_scanner=self.profile_scanner,
+            )
+            items = runner.scan_my_active_items(
+                headless=False,
+                use_secondary_monitor=use_secondary_flag,
+                hidden_mode=hidden_flag,
+                request_login_fn=self.request_login_dialog,
+            )
+
+            session_cookies = {}
+            if browser is not None and getattr(browser, "driver", None) is not None:
+                try:
+                    raw_cookies = browser.driver.get_cookies()
+                    if isinstance(raw_cookies, list):
+                        for cookie_obj in raw_cookies:
+                            if isinstance(cookie_obj, dict):
+                                c_name = cookie_obj.get("name")
+                                c_val = cookie_obj.get("value")
+                                if c_name and c_val is not None:
+                                    session_cookies[str(c_name)] = str(c_val)
+                except Exception:
+                    pass
+            self.relist_session_cookies = session_cookies
+            self.my_active_items = items
+
+            def _apply_loaded(loaded_items=items):
+                self.relist_selected_ids.clear()
+                self.relist_live_stats_cache.clear()
+                self.relist_current_page = 0
+                self.refresh_relist_categories_dropdown(loaded_items)
+                self.render_relist_items_list()
+                self.relist_status_label.configure(
+                    text=f"✅ Загружено моих активных товаров: {len(loaded_items)} шт. Отметьте нужные товары чекбоксами."
+                )
+
+            self.after(0, _apply_loaded)
+        except Exception as err:
+            logger.error(f"Ошибка загрузки моих товаров (/uk/my/clothes): {err}", exc_info=True)
+            self.after(0, lambda e=str(err): self.relist_status_label.configure(text=f"❌ Ошибка: {e}"))
+        finally:
+            if browser is not None:
+                browser.close()
+            worker_lock.release()
+            allow_sleep()
+            self.is_running = False
+            self.after(0, lambda: self.relist_load_button.configure(state="normal"))
+            self.after(0, lambda: self.relist_start_button.configure(state="normal"))
+
+    def start_profile_relist(self):
+        if self.is_running:
+            messagebox.showwarning("Внимание", "Конвейер уже выполняется!")
+            return
+
+        if not self.my_active_items:
+            messagebox.showwarning(
+                "Внимание",
+                "Сначала нажмите «🔄 Загрузить мои товары» для загрузки списка объявлений!",
+            )
+            return
+
+        # Формируем список выбранных ID в порядке от самых старых к новым
+        selected_ids = []
+        for item in self.my_active_items:
+            iid = str(item.get("item_id", "") or "").strip()
+            if iid and iid in self.relist_selected_ids:
+                selected_ids.append(iid)
+
+        if len(selected_ids) == 0:
+            messagebox.showwarning(
+                "Внимание",
+                "Не выбрано ни одного товара! Отметьте чекбоксы или используйте кнопки «Выбрать 5/10 старых».",
+            )
+            return
+
+        self.is_running = True
+        self.should_stop = False
+        self.relist_load_button.configure(state="disabled")
+        self.relist_start_button.configure(state="disabled")
+        self.relist_stop_button.configure(state="normal", text="⏹️ Остановить")
+        self.start_button.configure(state="disabled")
+        self.sync_start_button.configure(state="disabled")
+        self.relist_progress_bar.set(0)
+        self.relist_status_label.configure(
+            text=f"⏳ Запуск перевыставления выбранных товаров ({len(selected_ids)} шт.)..."
+        )
+
+        hidden_flag = self.relist_hidden_var.get()
+        use_secondary_flag = self.secondary_monitor_var.get()
+        cached_items = list(self.my_active_items)
+
+        threading.Thread(
+            target=self._run_relist_thread,
+            args=(selected_ids, cached_items, use_secondary_flag, hidden_flag),
+            daemon=True,
+        ).start()
+
+    def _run_relist_thread(
+        self,
+        selected_ids: list[str],
+        cached_items: list[dict],
+        use_secondary_flag: bool,
+        hidden_flag: bool,
+    ):
+        logger.info(
+            f"=== ЗАПУСК ПЕРЕВЫСТАВЛЕНИЯ ВЫБРАННЫХ МОИХ ТОВАРОВ ({len(selected_ids)} шт.) ==="
+        )
+        worker_lock = InterProcessFileLock(CHROME_WORKER_LOCK_PATH)
+        prevent_sleep()
+        prepare_image_folder(SAVE_FOLDER)
+
+        browser = None
+        parser = None
+        try:
+            if not worker_lock.acquire(blocking=False):
+                msg = "⚠️ Профиль Chrome занят фоновой задачей (Telegram-ботом). Подождите завершения."
+                logger.warning(msg)
+                self.after(0, lambda m=msg: self.relist_status_label.configure(text=m))
+                return
+
+            self._cleanup_closed_browser()
+            browser = BrowserManager(
+                use_secondary_monitor=use_secondary_flag,
+                hidden_mode=hidden_flag,
+            )
+            self.active_browser = browser
+            poster = ShafaPoster(
+                use_secondary_monitor=use_secondary_flag,
+                hidden_mode=hidden_flag,
+                browser_manager=browser,
+            )
+            parser = ShafaParser()
+            runner = PipelineRunner(
+                browser=browser,
+                poster=poster,
+                parser=parser,
+                profile_store=self.profile_store,
+                prepare_images_fn=prepare_images_for_upload,
+                cropped_folder=CROPPED_FOLDER,
+                profile_scanner=self.profile_scanner,
+            )
+
+            def on_item_start(item, index_num, total_count):
+                raw_title = item.get("title")
+                if raw_title:
+                    short_title = str(raw_title)[:60]
+                else:
+                    short_title = str(item.get("item_id", ""))
+                self.after(
+                    0,
+                    lambda idx=index_num, tot=total_count, t=short_title: self.relist_status_label.configure(
+                        text=f"♻️ Перевыставление ({idx}/{tot}): {t}..."
+                    ),
+                )
+
+            def on_progress(processed, total, success, failed, avg_time):
+                if total > 0:
+                    prog_val = processed / total
+                else:
+                    prog_val = 0.0
+                self.after(
+                    0,
+                    lambda pv=prog_val: self.relist_progress_bar.set(pv),
+                )
+
+            summary = runner.run_my_relist(
+                item_ids=selected_ids,
+                category_key=None,
+                limit=None,
+                headless=False,
+                my_items=cached_items,
+                use_secondary_monitor=use_secondary_flag,
+                hidden_mode=hidden_flag,
+                should_stop_fn=lambda: self.should_stop,
+                request_login_fn=self.request_login_dialog,
+                on_session_issue_fn=self.request_session_issue_dialog,
+                on_item_start_fn=on_item_start,
+                on_progress_fn=on_progress,
+            )
+
+            if summary.get("authorized", False):
+                relisted = summary.get("relisted_items") or []
+                failed_list = summary.get("failed_items") or []
+                updated_profs = summary.get("updated_profiles") or []
+
+                logger.info(
+                    f"=== ПЕРЕВЫСТАВЛЕНИЕ ЗАВЕРШЕНО: успешно {len(relisted)} шт., ошибок {len(failed_list)} шт. ==="
+                )
+                if updated_profs:
+                    logger.info(f"Обновлены связки в профилях (для аудита): {', '.join(updated_profs)}")
+
+                relisted_old_ids = set()
+                for rec in relisted:
+                    old_id = str(rec.get("old_my_item_id", "") or "").strip()
+                    if old_id:
+                        relisted_old_ids.add(old_id)
+                    logger.info(f"✅ Перевыставлен: {rec.get('title', '')} — {rec.get('my_item_url', '')}")
+
+                for rec in failed_list:
+                    logger.error(f"❌ Ошибка ({rec.get('old_my_item_url', '')}): {rec.get('error', '')}")
+
+                status_msg = (
+                    f"✅ Готово! Перевыставлено: {len(relisted)} шт., ошибок: {len(failed_list)} шт. (подробности в логах)"
+                )
+
+                def _apply_finish(done_ids=relisted_old_ids, m=status_msg):
+                    for done_id in done_ids:
+                        if done_id in self.relist_selected_ids:
+                            self.relist_selected_ids.remove(done_id)
+                    self.relist_status_label.configure(text=m)
+                    self.render_relist_items_list()
+
+                self.after(0, _apply_finish)
+
+        except Exception as err:
+            logger.error(f"Критическая ошибка перевыставления: {err}", exc_info=True)
+            self.after(0, lambda e=str(err): self.relist_status_label.configure(text=f"❌ Ошибка: {e}"))
+        finally:
+            if parser is not None:
+                parser.close()
+            worker_lock.release()
+            allow_sleep()
+            self.is_running = False
+            self.after(0, lambda: self.relist_load_button.configure(state="normal"))
+            self.after(0, lambda: self.relist_start_button.configure(state="normal"))
+            self.after(0, lambda: self.relist_stop_button.configure(state="disabled", text="⏹️ Остановить"))
+            self.after(0, lambda: self.start_button.configure(state="normal"))
+            self.after(0, lambda: self.sync_start_button.configure(state="normal"))
 
     # =========================================================================
     # ОБРАБОТЧИКИ СОБЫТИЙ АУДИТА И СИНХРОНИЗАЦИИ ПРОФИЛЕЙ
@@ -1460,6 +2395,7 @@ class ShafaApp(ctk.CTk):
         self.should_stop = True
         self.stop_button.configure(text="⏳ Завершаем текущий товар...", state="disabled")
         self.sync_stop_button.configure(text="⏳ Завершаем текущий товар...", state="disabled")
+        self.relist_stop_button.configure(text="⏳ Завершаем...", state="disabled")
         logger.info("Получен сигнал остановки: конвейер завершит текущий товар и сохранит прогресс.")
 
     def run_pipeline(self, urls):

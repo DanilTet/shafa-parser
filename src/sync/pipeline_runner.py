@@ -11,9 +11,11 @@
   (без провала оставшейся очереди в статус failed).
 """
 import concurrent.futures
+from datetime import datetime
 import random
 import re
 import time
+import requests
 from selenium.webdriver.common.by import By
 
 import src.config as app_config
@@ -28,7 +30,14 @@ from src.config import (
     SELECTOR_AUTH_FORM_OR_PROFILE_XPATH,
     SELECTOR_AUTH_LOGIN_BUTTON_XPATH,
 )
+from src.publisher.poster import deactivate_my_item
 from src.scraper.parser import DonorItemUnavailableError
+from src.scraper.profile_scanner import ProfileScanner
+from src.sync.category_utils import (
+    DEFAULT_CATEGORY_KEY,
+    format_category_label,
+    parse_category_from_url,
+)
 from src.sync.matching import normalize_slug
 from src.sync.profile_store import ProfileStore
 from src.utils.file_utils import save_product_to_json, save_product_to_txt
@@ -275,6 +284,265 @@ def ensure_alive_tab_focused(browser) -> bool:
         return False
 
 
+def parse_published_at_datetime(raw_published_at) -> datetime | None:
+    """
+    Парсит дату публикации (ISO, 'YYYY-MM-DD HH:MM:SS', 'DD.MM.YYYY' и т.д.) в naive datetime.
+    Возвращает None, если дата отсутствует или не распознана.
+    """
+    if raw_published_at is None:
+        return None
+    raw_text = str(raw_published_at).strip()
+    if not raw_text:
+        return None
+
+    if " (" in raw_text:
+        raw_text = raw_text.split(" (", 1)[0].strip()
+
+    dmy_match = re.match(r"^(\d{2})\.(\d{2})\.(\d{4})", raw_text)
+    if dmy_match:
+        try:
+            return datetime(
+                int(dmy_match.group(3)),
+                int(dmy_match.group(2)),
+                int(dmy_match.group(1)),
+            )
+        except ValueError:
+            return None
+
+    iso_candidate = raw_text
+    if iso_candidate.endswith("Z"):
+        iso_candidate = iso_candidate[:-1] + "+00:00"
+
+    parsed_dt = None
+    try:
+        parsed_dt = datetime.fromisoformat(iso_candidate)
+    except ValueError:
+        parsed_dt = None
+
+    if parsed_dt is None:
+        ymd_match = re.match(r"^(\d{4})-(\d{2})-(\d{2})", raw_text)
+        if ymd_match:
+            try:
+                parsed_dt = datetime(
+                    int(ymd_match.group(1)),
+                    int(ymd_match.group(2)),
+                    int(ymd_match.group(3)),
+                )
+            except ValueError:
+                return None
+
+    if parsed_dt is None:
+        return None
+
+    if parsed_dt.tzinfo is not None:
+        parsed_dt = parsed_dt.replace(tzinfo=None)
+    return parsed_dt
+
+
+def format_short_published_date(raw_published_at) -> str:
+    """
+    Форматирует дату публикации (ISO, 'YYYY-MM-DD HH:MM:SS', 'DD.MM.YYYY' и т.д.)
+    в короткий вид 'DD.MM.YYYY'. Возвращает пустую строку, если дата отсутствует.
+    """
+    parsed_dt = parse_published_at_datetime(raw_published_at)
+    if parsed_dt is None:
+        return ""
+    return parsed_dt.strftime("%d.%m.%Y")
+
+
+_LIVE_PUBLISHED_DATE_RE = re.compile(
+    r"(?:Опубліковано|Опубликовано)(?:\s|&nbsp;|&#160;)+(\d{2}\.\d{2}\.\d{4})",
+    flags=re.IGNORECASE,
+)
+
+_LIVE_LIKES_SPAN_RE = re.compile(
+    r"(?:Подобається|Нравится)\s*:?\s*(?:</[^>]+>\s*)*<span[^>]*>\s*(\d+)\s*</span>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+
+_LIVE_LIKES_PLAIN_RE = re.compile(
+    r"(?:Подобається|Нравится)\s*:\s*(\d+)",
+    flags=re.IGNORECASE,
+)
+
+_LIVE_STATS_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/128.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "uk-UA,uk;q=0.9,ru-UA;q=0.8,ru;q=0.7,en;q=0.5",
+}
+
+
+def parse_my_item_live_stats_from_html(html: str) -> dict:
+    """
+    Извлекает из HTML карточки товара реальную дату публикации (Опубліковано / Опубликовано DD.MM.YYYY)
+    и количество лайков (Подобається: / Нравится: -> следующий <span>).
+    """
+    result = {
+        "published_date": "",
+        "published_at": None,
+        "likes_count": None,
+    }
+    if not html or not isinstance(html, str):
+        return result
+
+    date_match = _LIVE_PUBLISHED_DATE_RE.search(html)
+    if date_match:
+        dmy_str = date_match.group(1)
+        result["published_date"] = dmy_str
+        parts = dmy_str.split(".")
+        if len(parts) == 3:
+            result["published_at"] = f"{parts[2]}-{parts[1]}-{parts[0]}"
+
+    likes_match = _LIVE_LIKES_SPAN_RE.search(html)
+    if likes_match is None:
+        likes_match = _LIVE_LIKES_PLAIN_RE.search(html)
+    if likes_match is not None:
+        try:
+            likes_num = int(likes_match.group(1))
+            if likes_num >= 0:
+                result["likes_count"] = likes_num
+        except (ValueError, TypeError):
+            pass
+
+    return result
+
+
+def fetch_my_item_live_stats(url: str, cookies=None, timeout: float = 8.0) -> dict:
+    """
+    Загружает HTML карточки товара через requests.get и парсит реальную дату публикации и лайки.
+    Возвращает {'published_date': str, 'published_at': str | None, 'likes_count': int | None}.
+    """
+    empty_res = {
+        "published_date": "",
+        "published_at": None,
+        "likes_count": None,
+    }
+    if not url:
+        return empty_res
+
+    target_url = str(url).strip()
+    if not target_url:
+        return empty_res
+    if target_url.startswith("/"):
+        target_url = "https://shafa.ua" + target_url
+
+    try:
+        resp = requests.get(
+            target_url,
+            headers=_LIVE_STATS_HEADERS,
+            cookies=cookies,
+            timeout=timeout,
+        )
+        if getattr(resp, "status_code", 0) != 200:
+            return empty_res
+        raw_html = getattr(resp, "text", "")
+        return parse_my_item_live_stats_from_html(raw_html)
+    except Exception as err:
+        logger.debug(f"fetch_my_item_live_stats({target_url}): {err}")
+        return empty_res
+
+
+def summarize_my_active_categories(items: list[dict]) -> list[dict]:
+    """
+    Группирует список моих активных объявлений по category_key и возвращает сводку
+    отсортированную по убыванию количества (при равенстве — по названию).
+    """
+    counts = {}
+    labels = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cat_key = item.get("category_key")
+        if not cat_key:
+            cat_key = DEFAULT_CATEGORY_KEY
+        cat_label = item.get("category_label")
+        if not cat_label:
+            cat_label = format_category_label(cat_key)
+
+        if cat_key in counts:
+            counts[cat_key] += 1
+        else:
+            counts[cat_key] = 1
+            labels[cat_key] = cat_label
+
+    summary = []
+    for cat_key, cnt in counts.items():
+        if cnt > 0:
+            summary.append({
+                "category_key": cat_key,
+                "category_label": labels[cat_key],
+                "count": cnt,
+            })
+
+    summary.sort(key=lambda rec: (-rec["count"], rec["category_label"]))
+    return summary
+
+
+def filter_my_active_items(
+    items: list[dict],
+    category_key: str = None,
+    item_ids: list[str] = None,
+    limit: int = None,
+) -> list[dict]:
+    """
+    Фильтрует отсортированный список моих активных объявлений по item_ids, category_key и limit.
+    Если переданы item_ids — возвращает выбранные объявления строго в порядке item_ids.
+    """
+    if not items:
+        return []
+
+    if item_ids is not None:
+        by_id = {}
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            eid = str(entry.get("item_id", "") or "").strip()
+            if eid and eid not in by_id:
+                by_id[eid] = entry
+
+        selected = []
+        seen = set()
+        for raw_id in item_ids:
+            if raw_id is None:
+                continue
+            sid = str(raw_id).strip()
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            if sid in by_id:
+                selected.append(by_id[sid])
+
+        if limit and limit > 0:
+            return selected[:limit]
+        return selected
+
+    filter_by_cat = False
+    target_key = None
+    if category_key is not None:
+        cleaned_key = str(category_key).strip().lower()
+        if cleaned_key and cleaned_key != "__all__":
+            filter_by_cat = True
+            target_key = cleaned_key
+
+    filtered = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        if filter_by_cat:
+            entry_cat = str(entry.get("category_key", "") or "").strip().lower()
+            if entry_cat != target_key:
+                continue
+        filtered.append(entry)
+
+    if limit and limit > 0:
+        return filtered[:limit]
+    return filtered
+
+
 class _SessionIssuePauseSignal(Exception):
     """Внутреннее исключение конвейера для постановки элемента на паузу при слёте сессии или капче."""
 
@@ -302,10 +570,12 @@ class PipelineRunner:
         pause_max: float = PAUSE_BETWEEN_ITEMS_MAX,
         state_path: str = None,
         hash_images_on_publish: bool = None,
+        profile_scanner=None,
     ):
         self.browser = browser
         self.poster = poster
         self.parser = parser
+        self.profile_scanner = profile_scanner
 
         if profile_store is not None:
             self.profile_store = profile_store
@@ -1174,3 +1444,828 @@ class PipelineRunner:
                 self.browser.reveal_window(use_secondary_monitor=use_secondary_monitor)
 
         return summary
+
+    def _deactivate_old_my_item(self, my_item_id, my_item_url) -> bool:
+        """Снимает старое собственное объявление через poster.deactivate_my_item или deactivate_my_item."""
+        has_id = my_item_id is not None and str(my_item_id).strip() != ""
+        has_url = my_item_url is not None and str(my_item_url).strip() != ""
+        if not has_id and not has_url:
+            return True
+
+        driver = getattr(self.browser, "driver", None)
+        poster_deactivate = getattr(self.poster, "deactivate_my_item", None)
+        if callable(poster_deactivate):
+            return bool(poster_deactivate(driver, my_item_id, my_item_url))
+        return bool(deactivate_my_item(driver, my_item_id, my_item_url))
+
+    def run_profile_relist(
+        self,
+        username_or_url: str,
+        category_key: str = None,
+        limit: int = 5,
+        headless: bool = True,
+        use_secondary_monitor: bool = False,
+        hidden_mode: bool = False,
+        should_stop_fn=None,
+        request_login_fn=None,
+        on_session_issue_fn=None,
+        on_item_start_fn=None,
+        on_progress_fn=None,
+    ) -> dict:
+        """
+        Конвейер перевыставления («Поднять старые товары»):
+        1. Берёт limit самых старых published-товаров из ProfileStore.
+        2. Для каждого товара проверяет и парсит карточку донора:
+           - если донор продан / 404 — снимает старое объявление у себя, помечает товар как проданный и идёт дальше;
+           - если донор активен — вызывает deactivate_my_item() для старого my_item_id,
+             затем публикует товар заново через существующий poster и обновляет запись в профиле.
+        3. Возвращает подробный отчёт (relisted_items, sold_removed_items, failed_items).
+        """
+        username = self.profile_store._clean_username(username_or_url)
+        candidates = self.profile_store.get_oldest_published_items(
+            username,
+            category_key=category_key,
+            limit=limit,
+        )
+
+        relisted_items = []
+        sold_removed_items = []
+        failed_items = []
+        total_items = len(candidates)
+        processed = 0
+        total_time = 0.0
+        measured_items = 0
+        stopped = False
+
+        if not candidates:
+            return {
+                "username": username,
+                "category_key": category_key,
+                "total": 0,
+                "processed": 0,
+                "relisted": 0,
+                "sold_removed": 0,
+                "failed": 0,
+                "avg_time": 0.0,
+                "stopped": False,
+                "authorized": True,
+                "relisted_items": relisted_items,
+                "sold_removed_items": sold_removed_items,
+                "failed_items": failed_items,
+            }
+
+        if not self._ensure_initial_authorization(
+            hidden_mode=hidden_mode,
+            use_secondary_monitor=use_secondary_monitor,
+            request_login_fn=request_login_fn,
+            auto_publish=True,
+        ):
+            return {
+                "username": username,
+                "category_key": category_key,
+                "total": total_items,
+                "processed": 0,
+                "relisted": 0,
+                "sold_removed": 0,
+                "failed": 0,
+                "avg_time": 0.0,
+                "stopped": True,
+                "authorized": False,
+                "relisted_items": relisted_items,
+                "sold_removed_items": sold_removed_items,
+                "failed_items": failed_items,
+            }
+
+        queue_len = len(candidates)
+        for idx, item in enumerate(candidates):
+            if should_stop_fn is not None and should_stop_fn():
+                logger.info("Конвейер перевыставления мягко остановлен пользователем.")
+                stopped = True
+                break
+
+            pre_issue = inspect_page_for_session_issue(getattr(self.browser, "driver", None))
+            if pre_issue is not None:
+                resumed = self._pause_for_user_resolution(
+                    issue_type=pre_issue,
+                    use_secondary_monitor=use_secondary_monitor,
+                    request_login_fn=request_login_fn,
+                    on_session_issue_fn=on_session_issue_fn,
+                )
+                if not resumed:
+                    stopped = True
+                    break
+
+            donor_url = str(item.get("url", "") or "").strip()
+            donor_item_id = str(item.get("item_id", "") or "").strip()
+            if not donor_item_id:
+                extracted_donor_id = extract_shafa_item_id(donor_url)
+                if extracted_donor_id:
+                    donor_item_id = extracted_donor_id
+
+            old_my_item_id = item.get("my_item_id")
+            old_my_item_url = item.get("my_item_url")
+            title = str(item.get("title", "") or "").strip()
+
+            if on_item_start_fn is not None:
+                on_item_start_fn(item, processed + 1, total_items)
+
+            logger.info(
+                f"[Перевыставление {processed + 1}/{total_items}] "
+                f"донор #{donor_item_id} (мой #{old_my_item_id})"
+            )
+
+            start_time = time.perf_counter()
+            attempt = 0
+            max_attempts = 2
+            aborted_on_pause = False
+
+            while attempt < max_attempts:
+                attempt += 1
+                try:
+                    if not donor_url:
+                        raise RuntimeError("У товара в профиле отсутствует URL донора")
+
+                    # 1. Проверяем и парсим карточку донора
+                    product_data = self.parser.parse_item(
+                        donor_url,
+                        fallback_driver=getattr(self.browser, "driver", None),
+                    )
+                    processed_images = self.prepare_images_fn(
+                        product_data.downloaded_images,
+                        self.cropped_folder,
+                    )
+
+                    # 2. Донор активен -> снимаем своё старое объявление
+                    deactivated_ok = self._deactivate_old_my_item(old_my_item_id, old_my_item_url)
+                    if not deactivated_ok:
+                        raise RuntimeError(
+                            f"Не удалось снять старое объявление #{old_my_item_id or old_my_item_url} "
+                            "перед перевыставлением"
+                        )
+
+                    # 3. Публикуем товар заново через существующий poster
+                    new_url = self.poster.publish(
+                        product_data,
+                        processed_images,
+                        deactivate_original=False,
+                        auto_publish=True,
+                    )
+
+                    post_issue = inspect_page_for_session_issue(getattr(self.browser, "driver", None))
+                    if post_issue is not None:
+                        raise _SessionIssuePauseSignal(post_issue)
+
+                    if not new_url:
+                        if not self._check_auth_non_destructive(auto_publish=True):
+                            raise _SessionIssuePauseSignal("auth")
+                        raise RuntimeError("Публикация не подтверждена: Shafa не вернула URL нового товара")
+
+                    new_my_item_id = extract_shafa_item_id(new_url)
+                    now_iso = datetime.now().isoformat(timespec="seconds")
+
+                    computed_my_hashes = None
+                    if self._is_hash_images_on_publish_enabled():
+                        if processed_images:
+                            local_hashes = compute_gallery_phashes_from_files(processed_images)
+                            if local_hashes:
+                                computed_my_hashes = local_hashes
+                        if not computed_my_hashes and new_url:
+                            remote_hashes = get_gallery_phashes(new_url)
+                            if remote_hashes:
+                                computed_my_hashes = remote_hashes
+
+                    # 4. Обновляем запись в data/sync_profiles/<username>.json
+                    self.profile_store.mark_item_status(
+                        username,
+                        donor_item_id,
+                        "published",
+                        my_item_url=new_url,
+                        my_item_id=new_my_item_id,
+                        my_image_hashes=computed_my_hashes,
+                        donor_state="active",
+                        published_at=now_iso,
+                    )
+
+                    resolved_title = title
+                    raw_prod_title = getattr(product_data, "title", None)
+                    if isinstance(raw_prod_title, str) and raw_prod_title.strip():
+                        resolved_title = raw_prod_title.strip()
+
+                    resolved_price = str(item.get("price", "") or "")
+                    raw_prod_price = getattr(product_data, "price", None)
+                    if raw_prod_price is not None and str(raw_prod_price).strip():
+                        resolved_price = str(raw_prod_price).strip()
+
+                    time_spent = round(time.perf_counter() - start_time, 2)
+                    total_time += time_spent
+                    measured_items += 1
+                    processed += 1
+
+                    relisted_items.append({
+                        "donor_item_id": donor_item_id,
+                        "donor_url": donor_url,
+                        "title": resolved_title,
+                        "price": resolved_price,
+                        "old_my_item_id": old_my_item_id,
+                        "old_my_item_url": old_my_item_url,
+                        "my_item_id": new_my_item_id,
+                        "my_item_url": new_url,
+                        "published_at": now_iso,
+                        "time_spent": time_spent,
+                    })
+                    logger.info(
+                        f"♻️ Перевыставлено #{donor_item_id}: #{old_my_item_id} -> #{new_my_item_id} "
+                        f"({time_spent}s) {new_url}"
+                    )
+                    break
+
+                except _SessionIssuePauseSignal as pause_sig:
+                    resumed = self._pause_for_user_resolution(
+                        issue_type=pause_sig.issue_type,
+                        use_secondary_monitor=use_secondary_monitor,
+                        request_login_fn=request_login_fn,
+                        on_session_issue_fn=on_session_issue_fn,
+                    )
+                    if resumed and attempt < max_attempts:
+                        logger.info(f"🔄 Повтор перевыставления после паузы: {donor_url}")
+                        continue
+                    aborted_on_pause = True
+                    stopped = True
+                    break
+
+                except Exception as err:
+                    if detect_error_donor_unavailable(err):
+                        logger.warning(
+                            f"🗑 Донор #{donor_item_id} ({donor_url}) продан/404 ({err}). "
+                            f"Снимаем старое объявление #{old_my_item_id} и помечаем проданным."
+                        )
+                        deactivated_ok = self._deactivate_old_my_item(old_my_item_id, old_my_item_url)
+                        self.profile_store.mark_item_status(
+                            username,
+                            donor_item_id,
+                            "skipped",
+                            error=f"Донор продан/удалён при перевыставлении: {err}",
+                            donor_state="sold_or_deleted",
+                        )
+                        processed += 1
+                        sold_removed_items.append({
+                            "donor_item_id": donor_item_id,
+                            "donor_url": donor_url,
+                            "title": title,
+                            "old_my_item_id": old_my_item_id,
+                            "old_my_item_url": old_my_item_url,
+                            "deactivated": deactivated_ok,
+                            "reason": str(err),
+                        })
+                        break
+
+                    detected_issue = inspect_page_for_session_issue(getattr(self.browser, "driver", None))
+                    if detected_issue is None:
+                        detected_issue = detect_error_session_issue(err)
+                    if detected_issue is None:
+                        if not self._check_auth_non_destructive(auto_publish=True):
+                            detected_issue = "auth"
+
+                    if detected_issue is not None:
+                        resumed = self._pause_for_user_resolution(
+                            issue_type=detected_issue,
+                            use_secondary_monitor=use_secondary_monitor,
+                            request_login_fn=request_login_fn,
+                            on_session_issue_fn=on_session_issue_fn,
+                        )
+                        if resumed and attempt < max_attempts:
+                            logger.info(f"🔄 Повтор перевыставления после восстановления доступа: {donor_url}")
+                            continue
+                        aborted_on_pause = True
+                        stopped = True
+                        break
+
+                    time_spent = round(time.perf_counter() - start_time, 2)
+                    logger.error(
+                        f"❌ Ошибка перевыставления #{donor_item_id} ({donor_url}): {err}",
+                        exc_info=True,
+                    )
+                    processed += 1
+                    failed_items.append({
+                        "donor_item_id": donor_item_id,
+                        "donor_url": donor_url,
+                        "title": title,
+                        "old_my_item_id": old_my_item_id,
+                        "old_my_item_url": old_my_item_url,
+                        "error": str(err),
+                        "time_spent": time_spent,
+                    })
+                    break
+
+            if aborted_on_pause:
+                break
+
+            if measured_items > 0:
+                avg_time = round(total_time / measured_items, 2)
+            else:
+                avg_time = 0.0
+
+            if on_progress_fn is not None:
+                on_progress_fn(
+                    processed=processed,
+                    total=total_items,
+                    success=len(relisted_items),
+                    failed=len(failed_items),
+                    avg_time=avg_time,
+                )
+
+            has_more = idx < (queue_len - 1)
+            if should_stop_fn is not None and should_stop_fn():
+                has_more = False
+            if has_more:
+                self._sleep_antiban()
+
+        if measured_items > 0:
+            final_avg_time = round(total_time / measured_items, 2)
+        else:
+            final_avg_time = 0.0
+
+        return {
+            "username": username,
+            "category_key": category_key,
+            "total": total_items,
+            "processed": processed,
+            "relisted": len(relisted_items),
+            "sold_removed": len(sold_removed_items),
+            "failed": len(failed_items),
+            "avg_time": final_avg_time,
+            "stopped": stopped,
+            "authorized": True,
+            "relisted_items": relisted_items,
+            "sold_removed_items": sold_removed_items,
+            "failed_items": failed_items,
+        }
+
+    def scan_my_active_items(
+        self,
+        headless: bool = True,
+        use_secondary_monitor: bool = False,
+        hidden_mode: bool = False,
+        request_login_fn=None,
+    ) -> list[dict]:
+        """
+        Парсит список активных объявлений напрямую из моего кабинета /uk/my/clothes
+        (item_id, url, title, price, category_key, category_label)
+        и сортирует от самых старых к новым (по возрастанию числового item_id,
+        а при нечисловом ID — в обратном порядке с конца витрины).
+        """
+        if not self._ensure_initial_authorization(
+            hidden_mode=hidden_mode,
+            use_secondary_monitor=use_secondary_monitor,
+            request_login_fn=request_login_fn,
+            auto_publish=False,
+        ):
+            raise RuntimeError("Требуется авторизация на Shafa.ua для сканирования /uk/my/clothes")
+
+        driver = getattr(self.browser, "driver", None)
+        if driver is None:
+            raise RuntimeError("Драйвер браузера не запущен для сканирования /uk/my/clothes")
+
+        scanner = self.profile_scanner
+        if scanner is None:
+            scanner = ProfileScanner()
+
+        raw_listings = scanner.scan_target_account_listings(driver)
+        if not raw_listings:
+            return []
+
+        enriched = []
+        seen_ids = set()
+        for orig_idx, raw in enumerate(raw_listings):
+            if not isinstance(raw, dict):
+                continue
+            url_str = str(raw.get("url", "") or "").strip()
+            if url_str.startswith("/"):
+                url_str = "https://shafa.ua" + url_str
+
+            raw_id = raw.get("item_id")
+            if raw_id is not None and str(raw_id).strip() != "":
+                item_id_str = str(raw_id).strip()
+            else:
+                extracted_id = extract_shafa_item_id(url_str)
+                if extracted_id:
+                    item_id_str = str(extracted_id)
+                else:
+                    item_id_str = ""
+
+            if not item_id_str or item_id_str in seen_ids:
+                continue
+            seen_ids.add(item_id_str)
+
+            title_str = str(raw.get("title", "") or "").strip()
+            raw_price = raw.get("price")
+            if raw_price is not None:
+                price_str = str(raw_price).strip()
+            else:
+                price_str = ""
+
+            image_url_str = str(raw.get("image_url", "") or "").strip()
+
+            raw_likes = raw.get("likes_count")
+            likes_val = None
+            if raw_likes is not None and str(raw_likes).strip() != "":
+                try:
+                    parsed_likes = int(raw_likes)
+                    if parsed_likes >= 0:
+                        likes_val = parsed_likes
+                except (ValueError, TypeError):
+                    likes_val = None
+
+            raw_pub_at = raw.get("published_at")
+            if raw_pub_at is not None and str(raw_pub_at).strip() != "":
+                pub_at_str = str(raw_pub_at).strip()
+            else:
+                pub_at_str = None
+
+            parsed_dt = parse_published_at_datetime(pub_at_str)
+            if parsed_dt is not None:
+                short_date_str = parsed_dt.strftime("%d.%m.%Y")
+            else:
+                short_date_str = ""
+
+            cat_key, cat_label = parse_category_from_url(url_str, title=title_str)
+
+            if item_id_str.isdigit():
+                id_secondary = (0, int(item_id_str), "")
+            else:
+                id_secondary = (1, 0, item_id_str)
+
+            # Если реальная дата публикации известна — сортируем по дате по возрастанию
+            # (с item_id как вторичным ключом); без даты — строго по возрастанию числового item_id.
+            if parsed_dt is not None:
+                sort_key = (0, parsed_dt, id_secondary, -orig_idx)
+            else:
+                sort_key = (1, datetime.max, id_secondary, -orig_idx)
+
+            enriched.append((
+                sort_key,
+                {
+                    "item_id": item_id_str,
+                    "url": url_str,
+                    "title": title_str,
+                    "price": price_str,
+                    "image_url": image_url_str,
+                    "likes_count": likes_val,
+                    "published_at": pub_at_str,
+                    "published_date": short_date_str,
+                    "category_key": cat_key,
+                    "category_label": cat_label,
+                },
+            ))
+
+        enriched.sort(key=lambda pair: pair[0])
+
+        result = []
+        for _sort_key, entry in enriched:
+            result.append(entry)
+
+        logger.info(f"📋 Просканировано моих активных объявлений (/uk/my/clothes): {len(result)} шт.")
+        return result
+
+    def run_my_relist(
+        self,
+        item_ids: list[str] = None,
+        category_key: str = None,
+        limit: int = 5,
+        headless: bool = True,
+        my_items: list[dict] = None,
+        use_secondary_monitor: bool = False,
+        hidden_mode: bool = False,
+        should_stop_fn=None,
+        request_login_fn=None,
+        on_session_issue_fn=None,
+        on_item_start_fn=None,
+        on_progress_fn=None,
+    ) -> dict:
+        """
+        Перевыставление моих активных объявлений напрямую с моей старой карточки:
+        1. Берёт my_items (или сканирует /uk/my/clothes через scan_my_active_items).
+        2. Отбирает нужные товары по item_ids или по category_key + limit самых старых.
+        3. Для каждого товара:
+           - парсит данные (фото, название, описание, цена, бренд, размер, цвета, характеристики)
+             прямо с моей старой карточки;
+           - снимает/удаляет старую карточку через deactivate_my_item();
+           - публикует товар заново через poster.publish(..., auto_publish=True);
+           - если старый my_item_id числится в каком-либо data/sync_profiles/*.json,
+             обновляет там my_item_id, my_item_url и published_at (ISO).
+        """
+        relisted_items = []
+        failed_items = []
+        updated_profiles_all = []
+        updated_profiles_seen = set()
+
+        if my_items is None:
+            try:
+                source_items = self.scan_my_active_items(
+                    headless=headless,
+                    use_secondary_monitor=use_secondary_monitor,
+                    hidden_mode=hidden_mode,
+                    request_login_fn=request_login_fn,
+                )
+            except RuntimeError as auth_err:
+                if "авторизац" in str(auth_err).lower():
+                    return {
+                        "category_key": category_key,
+                        "total": 0,
+                        "processed": 0,
+                        "relisted": 0,
+                        "failed": 0,
+                        "avg_time": 0.0,
+                        "stopped": True,
+                        "authorized": False,
+                        "relisted_items": relisted_items,
+                        "failed_items": failed_items,
+                        "updated_profiles": updated_profiles_all,
+                    }
+                raise
+        else:
+            source_items = list(my_items)
+
+        candidates = filter_my_active_items(
+            source_items,
+            category_key=category_key,
+            item_ids=item_ids,
+            limit=limit,
+        )
+
+        total_items = len(candidates)
+        processed = 0
+        total_time = 0.0
+        measured_items = 0
+        stopped = False
+
+        if not candidates:
+            return {
+                "category_key": category_key,
+                "total": 0,
+                "processed": 0,
+                "relisted": 0,
+                "failed": 0,
+                "avg_time": 0.0,
+                "stopped": False,
+                "authorized": True,
+                "relisted_items": relisted_items,
+                "failed_items": failed_items,
+                "updated_profiles": updated_profiles_all,
+            }
+
+        if not self._ensure_initial_authorization(
+            hidden_mode=hidden_mode,
+            use_secondary_monitor=use_secondary_monitor,
+            request_login_fn=request_login_fn,
+            auto_publish=True,
+        ):
+            return {
+                "category_key": category_key,
+                "total": total_items,
+                "processed": 0,
+                "relisted": 0,
+                "failed": 0,
+                "avg_time": 0.0,
+                "stopped": True,
+                "authorized": False,
+                "relisted_items": relisted_items,
+                "failed_items": failed_items,
+                "updated_profiles": updated_profiles_all,
+            }
+
+        queue_len = len(candidates)
+        for idx, item in enumerate(candidates):
+            if should_stop_fn is not None and should_stop_fn():
+                logger.info("Перевыставление моих товаров мягко остановлено пользователем.")
+                stopped = True
+                break
+
+            pre_issue = inspect_page_for_session_issue(getattr(self.browser, "driver", None))
+            if pre_issue is not None:
+                resumed = self._pause_for_user_resolution(
+                    issue_type=pre_issue,
+                    use_secondary_monitor=use_secondary_monitor,
+                    request_login_fn=request_login_fn,
+                    on_session_issue_fn=on_session_issue_fn,
+                )
+                if not resumed:
+                    stopped = True
+                    break
+
+            old_my_item_url = str(item.get("url", "") or "").strip()
+            old_my_item_id = str(item.get("item_id", "") or "").strip()
+            if not old_my_item_id:
+                extracted_old_id = extract_shafa_item_id(old_my_item_url)
+                if extracted_old_id:
+                    old_my_item_id = extracted_old_id
+
+            title = str(item.get("title", "") or "").strip()
+
+            if on_item_start_fn is not None:
+                on_item_start_fn(item, processed + 1, total_items)
+
+            logger.info(
+                f"[Перевыставление {processed + 1}/{total_items}] "
+                f"мой товар #{old_my_item_id} ({old_my_item_url})"
+            )
+
+            start_time = time.perf_counter()
+            attempt = 0
+            max_attempts = 2
+            aborted_on_pause = False
+
+            while attempt < max_attempts:
+                attempt += 1
+                try:
+                    if not old_my_item_url:
+                        raise RuntimeError("У выбранного товара отсутствует URL карточки")
+
+                    # 1. Парсим данные прямо с моей старой карточки
+                    product_data = self.parser.parse_item(
+                        old_my_item_url,
+                        fallback_driver=getattr(self.browser, "driver", None),
+                    )
+                    processed_images = self.prepare_images_fn(
+                        product_data.downloaded_images,
+                        self.cropped_folder,
+                    )
+
+                    # 2. Снимаем/удаляем старую карточку
+                    deactivated_ok = self._deactivate_old_my_item(old_my_item_id, old_my_item_url)
+                    if not deactivated_ok:
+                        raise RuntimeError(
+                            f"Не удалось снять старую карточку #{old_my_item_id or old_my_item_url} "
+                            "перед перевыставлением"
+                        )
+
+                    # 3. Публикуем товар заново
+                    new_url = self.poster.publish(
+                        product_data,
+                        processed_images,
+                        deactivate_original=False,
+                        auto_publish=True,
+                    )
+
+                    post_issue = inspect_page_for_session_issue(getattr(self.browser, "driver", None))
+                    if post_issue is not None:
+                        raise _SessionIssuePauseSignal(post_issue)
+
+                    if not new_url:
+                        if not self._check_auth_non_destructive(auto_publish=True):
+                            raise _SessionIssuePauseSignal("auth")
+                        raise RuntimeError("Публикация не подтверждена: Shafa не вернула URL нового товара")
+
+                    new_my_item_id = extract_shafa_item_id(new_url)
+                    now_iso = datetime.now().isoformat(timespec="seconds")
+
+                    computed_my_hashes = None
+                    if self._is_hash_images_on_publish_enabled():
+                        if processed_images:
+                            local_hashes = compute_gallery_phashes_from_files(processed_images)
+                            if local_hashes:
+                                computed_my_hashes = local_hashes
+                        if not computed_my_hashes and new_url:
+                            remote_hashes = get_gallery_phashes(new_url)
+                            if remote_hashes:
+                                computed_my_hashes = remote_hashes
+
+                    # 4. Синхронизируем my_item_id / my_item_url / published_at во всех data/sync_profiles/*.json
+                    synced_profiles = self.profile_store.update_my_item_across_profiles(
+                        old_my_item_id=old_my_item_id,
+                        new_my_item_id=new_my_item_id,
+                        new_my_item_url=new_url,
+                        published_at=now_iso,
+                        my_image_hashes=computed_my_hashes,
+                    )
+                    for prof_name in synced_profiles:
+                        if prof_name not in updated_profiles_seen:
+                            updated_profiles_seen.add(prof_name)
+                            updated_profiles_all.append(prof_name)
+
+                    resolved_title = title
+                    raw_prod_title = getattr(product_data, "title", None)
+                    if isinstance(raw_prod_title, str) and raw_prod_title.strip():
+                        resolved_title = raw_prod_title.strip()
+
+                    resolved_price = str(item.get("price", "") or "")
+                    raw_prod_price = getattr(product_data, "price", None)
+                    if raw_prod_price is not None and str(raw_prod_price).strip():
+                        resolved_price = str(raw_prod_price).strip()
+
+                    time_spent = round(time.perf_counter() - start_time, 2)
+                    total_time += time_spent
+                    measured_items += 1
+                    processed += 1
+
+                    relisted_items.append({
+                        "title": resolved_title,
+                        "price": resolved_price,
+                        "old_my_item_id": old_my_item_id,
+                        "old_my_item_url": old_my_item_url,
+                        "my_item_id": new_my_item_id,
+                        "my_item_url": new_url,
+                        "donor_url": old_my_item_url,
+                        "published_at": now_iso,
+                        "synced_profiles": synced_profiles,
+                        "time_spent": time_spent,
+                    })
+                    logger.info(
+                        f"♻️ Перевыставлен мой товар #{old_my_item_id} -> #{new_my_item_id} "
+                        f"({time_spent}s) {new_url}"
+                    )
+                    break
+
+                except _SessionIssuePauseSignal as pause_sig:
+                    resumed = self._pause_for_user_resolution(
+                        issue_type=pause_sig.issue_type,
+                        use_secondary_monitor=use_secondary_monitor,
+                        request_login_fn=request_login_fn,
+                        on_session_issue_fn=on_session_issue_fn,
+                    )
+                    if resumed and attempt < max_attempts:
+                        logger.info(f"🔄 Повтор перевыставления после паузы: {old_my_item_url}")
+                        continue
+                    aborted_on_pause = True
+                    stopped = True
+                    break
+
+                except Exception as err:
+                    detected_issue = inspect_page_for_session_issue(getattr(self.browser, "driver", None))
+                    if detected_issue is None:
+                        detected_issue = detect_error_session_issue(err)
+                    if detected_issue is None:
+                        if not self._check_auth_non_destructive(auto_publish=True):
+                            detected_issue = "auth"
+
+                    if detected_issue is not None:
+                        resumed = self._pause_for_user_resolution(
+                            issue_type=detected_issue,
+                            use_secondary_monitor=use_secondary_monitor,
+                            request_login_fn=request_login_fn,
+                            on_session_issue_fn=on_session_issue_fn,
+                        )
+                        if resumed and attempt < max_attempts:
+                            logger.info(f"🔄 Повтор перевыставления после восстановления доступа: {old_my_item_url}")
+                            continue
+                        aborted_on_pause = True
+                        stopped = True
+                        break
+
+                    time_spent = round(time.perf_counter() - start_time, 2)
+                    logger.error(
+                        f"❌ Ошибка перевыставления моего товара #{old_my_item_id} ({old_my_item_url}): {err}",
+                        exc_info=True,
+                    )
+                    processed += 1
+                    failed_items.append({
+                        "donor_url": old_my_item_url,
+                        "old_my_item_id": old_my_item_id,
+                        "old_my_item_url": old_my_item_url,
+                        "title": title,
+                        "error": str(err),
+                        "time_spent": time_spent,
+                    })
+                    break
+
+            if aborted_on_pause:
+                break
+
+            if measured_items > 0:
+                avg_time = round(total_time / measured_items, 2)
+            else:
+                avg_time = 0.0
+
+            if on_progress_fn is not None:
+                on_progress_fn(
+                    processed=processed,
+                    total=total_items,
+                    success=len(relisted_items),
+                    failed=len(failed_items),
+                    avg_time=avg_time,
+                )
+
+            has_more = idx < (queue_len - 1)
+            if should_stop_fn is not None and should_stop_fn():
+                has_more = False
+            if has_more:
+                self._sleep_antiban()
+
+        if measured_items > 0:
+            final_avg_time = round(total_time / measured_items, 2)
+        else:
+            final_avg_time = 0.0
+
+        return {
+            "category_key": category_key,
+            "total": total_items,
+            "processed": processed,
+            "relisted": len(relisted_items),
+            "failed": len(failed_items),
+            "avg_time": final_avg_time,
+            "stopped": stopped,
+            "authorized": True,
+            "relisted_items": relisted_items,
+            "failed_items": failed_items,
+            "updated_profiles": updated_profiles_all,
+        }

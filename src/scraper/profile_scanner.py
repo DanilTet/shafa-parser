@@ -340,7 +340,172 @@ class ProfileScanner:
             const items = [];
             const seen = new Set();
             const links = document.querySelectorAll("a[href*='-']");
-            
+
+            const apolloDates = new Map();
+            const apolloImages = new Map();
+            const apolloLikes = new Map();
+            try {
+                const state = window.__APOLLO_STATE__;
+                if (state && typeof state === 'object') {
+                    for (const key of Object.keys(state)) {
+                        const obj = state[key];
+                        if (!obj || typeof obj !== 'object') continue;
+                        const tname = String(obj.__typename || '').toLowerCase();
+                        const keyLow = String(key || '').toLowerCase();
+                        const isProductObj = (
+                            tname.includes('product') ||
+                            tname.includes('item') ||
+                            tname.includes('listing') ||
+                            keyLow.startsWith('product:') ||
+                            keyLow.startsWith('productdetails:') ||
+                            keyLow.startsWith('userproduct:') ||
+                            keyLow.startsWith('catalogproduct:')
+                        );
+                        if (!isProductObj) continue;
+
+                        let pid = '';
+                        if (obj.id !== undefined && obj.id !== null) {
+                            pid = String(obj.id).trim();
+                        } else {
+                            const km = key.match(/:(\d+)$/);
+                            if (km) pid = km[1];
+                        }
+                        if (!pid || !/^\d+$/.test(pid)) continue;
+
+                        const rawDate = (
+                            obj.publishedAt ||
+                            obj.published_at ||
+                            obj.createdAt ||
+                            obj.created_at ||
+                            obj.dateCreated ||
+                            obj.date_created ||
+                            ''
+                        );
+                        if (rawDate && !apolloDates.has(pid)) {
+                            apolloDates.set(pid, String(rawDate));
+                        }
+
+                        const likeFields = [
+                            obj.likesCount,
+                            obj.favoritesCount,
+                            obj.favouriteCount,
+                            obj.favouritesCount,
+                            obj.wishlistCount,
+                            obj.likes_count,
+                            obj.favorites_count,
+                            obj.inFavoritesCount
+                        ];
+                        for (const lv of likeFields) {
+                            if (lv !== undefined && lv !== null && lv !== '' && !isNaN(Number(lv))) {
+                                const numLikes = parseInt(lv, 10);
+                                if (!isNaN(numLikes) && numLikes >= 0 && !apolloLikes.has(pid)) {
+                                    apolloLikes.set(pid, numLikes);
+                                }
+                                break;
+                            }
+                        }
+
+                        const rawImg = obj.mainPhotoUrl || obj.photoUrl || obj.thumbnailUrl || obj.imageUrl || (obj.mainPhoto && obj.mainPhoto.url) || '';
+                        if (rawImg && typeof rawImg === 'string' && rawImg.startsWith('http') && !apolloImages.has(pid)) {
+                            apolloImages.set(pid, rawImg);
+                        }
+                    }
+                }
+            } catch(e) {}
+
+            function findCardContainer(anchor, itemId) {
+                let current = anchor;
+                for (let depth = 0; depth < 4; depth++) {
+                    const parent = current.parentElement;
+                    if (!parent) break;
+                    const innerLinks = parent.querySelectorAll("a[href*='-']");
+                    let hasOtherProduct = false;
+                    for (const link of innerLinks) {
+                        const m = (link.href || '').match(/\/(\d+)-[a-zA-Z0-9_-]+/);
+                        if (m && m[1] !== itemId) {
+                            hasOtherProduct = true;
+                            break;
+                        }
+                    }
+                    if (hasOtherProduct) break;
+                    current = parent;
+                }
+                return current;
+            }
+
+            function extractImageUrl(card, itemId) {
+                try {
+                    const imgs = card.querySelectorAll('img');
+                    for (const img of imgs) {
+                        const candidates = [
+                            img.currentSrc || '',
+                            img.src || '',
+                            img.getAttribute('data-src') || '',
+                            img.getAttribute('data-lazy-src') || ''
+                        ];
+                        for (const cand of candidates) {
+                            const s = String(cand || '').trim();
+                            if (s && s.startsWith('http') && !s.includes('data:image')) {
+                                return s;
+                            }
+                        }
+                    }
+                } catch(e) {}
+                if (apolloImages.has(itemId)) {
+                    return apolloImages.get(itemId);
+                }
+                return '';
+            }
+
+            function extractPrice(card) {
+                try {
+                    const nodes = card.querySelectorAll('p, span, div, strong, b');
+                    for (const node of nodes) {
+                        if (node.children && node.children.length > 0) continue;
+                        const txt = (node.innerText || '').trim();
+                        const pm = txt.match(/^(\d[\d\s]*)\s*(?:грн|₴|uah)\.?$/i);
+                        if (pm) {
+                            const tag = node.tagName.toLowerCase();
+                            const style = window.getComputedStyle(node);
+                            if (tag !== 's' && tag !== 'del' && !(style.textDecorationLine || '').includes('line-through')) {
+                                return pm[1].replace(/\s+/g, '');
+                            }
+                        }
+                    }
+                    const fallbackPm = (card.innerText || '').match(/(\d[\d\s]*)\s*(?:грн|₴|uah)/i);
+                    if (fallbackPm) {
+                        return fallbackPm[1].replace(/\s+/g, '');
+                    }
+                } catch(e) {}
+                return '';
+            }
+
+            function extractDate(itemId) {
+                if (apolloDates.has(itemId)) {
+                    return apolloDates.get(itemId);
+                }
+                return null;
+            }
+
+            function extractLikes(card, itemId) {
+                if (apolloLikes.has(itemId)) {
+                    return apolloLikes.get(itemId);
+                }
+                try {
+                    const likeNodes = card.querySelectorAll(
+                        "[class*='like'], [class*='fav'], [class*='heart'], [class*='wish'], " +
+                        "[aria-label*='обране'], [aria-label*='избран'], [aria-label*='like'], [data-testid*='like'], [data-testid*='fav']"
+                    );
+                    for (const node of likeNodes) {
+                        const txt = String(node.innerText || '').trim();
+                        if (/^\d+$/.test(txt)) {
+                            return parseInt(txt, 10);
+                        }
+                    }
+                } catch(e) {}
+                return null;
+            }
+
             for (const a of links) {
                 const href = a.href;
                 if (!href || href.includes('/dynamic-') || href.includes('/page/') || href.includes('/help') || href.includes('/member/')) continue;
@@ -350,13 +515,14 @@ class ProfileScanner:
                     const slug = match[2];
                     if (!seen.has(id)) {
                         seen.add(id);
-                        
+                        const card = findCardContainer(a, id);
+
                         let title = '';
                         try {
                             const lines = a.innerText.split('\n').map(l => l.trim()).filter(l => l.length > 0);
                             for (const line of lines) {
-                                if (!line.match(/^\d+[\s]*(?:грн|uah|\$|€)/i) && 
-                                    !line.match(/^(?:активно|неактивно|опубліковано|чернетка|деактивовано|резерв|промо|заповнено)/i) && 
+                                if (!line.match(/^\d+[\s]*(?:грн|uah|\$|€)/i) &&
+                                    !line.match(/^(?:активно|неактивно|опубліковано|чернетка|деактивовано|резерв|промо|заповнено)/i) &&
                                     !line.match(/заповнено/i) &&
                                     !line.match(/^\d+%/i) &&
                                     line.length > title.length) {
@@ -367,7 +533,17 @@ class ProfileScanner:
                         if (!title) {
                             title = slug.replace(/-/g, ' ');
                         }
-                        items.push({ item_id: id, url: href, slug: slug, title: title });
+
+                        items.push({
+                            item_id: id,
+                            url: href,
+                            slug: slug,
+                            title: title,
+                            price: extractPrice(card),
+                            image_url: extractImageUrl(card, id),
+                            published_at: extractDate(id),
+                            likes_count: extractLikes(card, id)
+                        });
                     }
                 }
             }

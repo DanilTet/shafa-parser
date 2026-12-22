@@ -33,7 +33,11 @@ from src.publisher.poster import ShafaPoster
 from src.scraper.parser import ShafaParser
 from src.scraper.profile_scanner import ProfileScanner
 from src.sync.category_utils import format_category_label
-from src.sync.pipeline_runner import PipelineRunner
+from src.sync.pipeline_runner import (
+    PipelineRunner,
+    filter_my_active_items,
+    summarize_my_active_categories,
+)
 from src.sync.profile_store import ProfileStore
 from src.sync.sold_checker import SoldChecker
 from src.sync.tg_queue import (
@@ -64,6 +68,7 @@ from src.utils.state_manager import STATE_FILE_PATH, load_state
 
 BTN_AUDIT_SOLD = "Аудит проданных"
 BTN_SCAN_AND_TRANSFER = "Скан и перенос"
+BTN_RELIST_OLD = "♻️ Поднять старые"
 BTN_STATUS_QUEUE = "Статус / Очередь"
 
 POWER_CHECK_INTERVAL_SECONDS = 30.0
@@ -186,6 +191,7 @@ def build_main_menu_keyboard() -> ReplyKeyboardMarkup:
             KeyboardButton(text=BTN_SCAN_AND_TRANSFER),
         ],
         [
+            KeyboardButton(text=BTN_RELIST_OLD),
             KeyboardButton(text=BTN_STATUS_QUEUE),
         ],
     ]
@@ -268,6 +274,276 @@ class ScanSelectionState:
     def clear(self, user_id: int):
         if user_id in self._sessions:
             del self._sessions[user_id]
+
+
+class RelistSelectionState:
+    """
+    Хранит в памяти состояние навигации «♻️ Поднять старые» (мои товары из /uk/my/clothes)
+    по user_id, чтобы все callback_data оставались короткими (< 64 байт).
+    """
+
+    def __init__(self):
+        self._sessions: dict[int, dict] = {}
+
+    def get(self, user_id: int) -> dict:
+        if user_id not in self._sessions:
+            self._sessions[user_id] = {
+                "items": [],
+                "categories": [],
+                "cat_page": 0,
+                "category_key": None,
+                "category_label": "Все категории",
+                "category_count": 0,
+                "manual_items": [],
+                "manual_page": 0,
+                "selected_ids": [],
+            }
+        return self._sessions[user_id]
+
+    def clear(self, user_id: int):
+        if user_id in self._sessions:
+            del self._sessions[user_id]
+
+
+def build_relist_categories_menu(
+    categories: list[dict],
+    page: int = 0,
+    per_page: int = CATEGORIES_PER_PAGE,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит текст и Inline-клавиатуру выбора категории моих активных товаров с пагинацией."""
+    total_active = 0
+    for cat in categories:
+        total_active += int(cat.get("count", 0))
+
+    if total_active == 0 or len(categories) == 0:
+        rows = [
+            [
+                InlineKeyboardButton(text="✖️ Закрыть", callback_data="menu_cancel"),
+            ]
+        ]
+        return (
+            "♻️ В вашем кабинете /uk/my/clothes не найдено активных объявлений.",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+
+    total_pages = (len(categories) + per_page - 1) // per_page
+    if page < 0:
+        page = 0
+    if page >= total_pages:
+        page = total_pages - 1
+
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"Все категории (всего {total_active})",
+                callback_data="rc:all",
+            )
+        ]
+    ]
+
+    start_idx = page * per_page
+    end_idx = start_idx + per_page
+    if end_idx > len(categories):
+        end_idx = len(categories)
+
+    for idx in range(start_idx, end_idx):
+        cat = categories[idx]
+        cat_label = str(cat.get("category_label", "Інше"))
+        cat_cnt = int(cat.get("count", 0))
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{cat_label} ({cat_cnt} шт.)",
+                callback_data=f"rc:{idx}",
+            )
+        ])
+
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="◀️", callback_data=f"rcp:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton(text="▶️", callback_data=f"rcp:{page + 1}"))
+        rows.append(nav_row)
+
+    rows.append([
+        InlineKeyboardButton(text="✖️ Отмена", callback_data="menu_cancel"),
+    ])
+
+    text = (
+        f"♻️ Поднять старые — ваши активные объявления ({total_active} шт.)\n"
+        f"Выберите категорию (стр. {page + 1}/{total_pages}):"
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_relist_limit_menu(
+    category_label: str,
+    active_count: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит текст и клавиатуру выбора режима перевыставления (5 / 10 / 20 самых старых или вручную)."""
+    text = (
+        "♻️ Поднять старые — мои объявления\n"
+        f"📁 Категория: {category_label}\n"
+        f"Активных товаров: {active_count} шт.\n\n"
+        "Выберите количество самых старых товаров или ручной выбор:"
+    )
+    rows = [
+        [
+            InlineKeyboardButton(text="5 самых старых", callback_data="rl:5"),
+            InlineKeyboardButton(text="10 самых старых", callback_data="rl:10"),
+        ],
+        [
+            InlineKeyboardButton(text="20 самых старых", callback_data="rl:20"),
+        ],
+        [
+            InlineKeyboardButton(text="☑️ Выбрать вручную", callback_data="rl:man"),
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ Назад к категориям", callback_data="rl:back"),
+            InlineKeyboardButton(text="✖️ Отмена", callback_data="menu_cancel"),
+        ],
+    ]
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_relist_manual_selection_menu(
+    category_label: str,
+    items: list[dict],
+    selected_ids: list[str],
+    page: int = 0,
+    per_page: int = MANUAL_ITEMS_PER_PAGE,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """
+    Строит постраничное меню ручного выбора моих самых старых вещей (по 6 шт. на страницу)
+    с ценой и кликабельными ссылками на объявления в тексте сообщения.
+    """
+    if not items:
+        rows = [
+            [
+                InlineKeyboardButton(text="⬅️ Назад к категориям", callback_data="rl:back"),
+                InlineKeyboardButton(text="✖️ Отмена", callback_data="menu_cancel"),
+            ]
+        ]
+        return (
+            f"♻️ Категория: {category_label}\nВ этой категории нет активных объявлений.",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+
+    selected_set = set()
+    for raw_sid in selected_ids:
+        selected_set.add(str(raw_sid))
+
+    total_pages = (len(items) + per_page - 1) // per_page
+    if page < 0:
+        page = 0
+    if page >= total_pages:
+        page = total_pages - 1
+
+    start_idx = page * per_page
+    end_idx = start_idx + per_page
+    if end_idx > len(items):
+        end_idx = len(items)
+
+    text_lines = [
+        "☑️ Ручной выбор — самые старые вещи",
+        f"📁 {category_label} | Стр. {page + 1}/{total_pages} | Выбрано: {len(selected_set)} шт.",
+        "",
+    ]
+    rows = []
+
+    for idx in range(start_idx, end_idx):
+        item = items[idx]
+        item_id = str(item.get("item_id", "") or "")
+        if item_id in selected_set:
+            mark = "✅"
+        else:
+            mark = "⬜"
+
+        raw_title = item.get("title", "")
+        if not raw_title:
+            raw_title = f"Товар #{item_id}"
+        short_title = format_short_title(raw_title, max_chars=MANUAL_BUTTON_TITLE_MAX_LEN)
+        price_str = format_manual_item_price(item.get("price"))
+
+        if price_str:
+            btn_text = f"{mark} {short_title} • {price_str}"
+            line_head = f"{idx + 1}. {mark} {short_title} • {price_str}"
+        else:
+            btn_text = f"{mark} {short_title}"
+            line_head = f"{idx + 1}. {mark} {short_title}"
+
+        rows.append([
+            InlineKeyboardButton(
+                text=btn_text,
+                callback_data=f"rmt:{idx}",
+            )
+        ])
+
+        item_url = str(item.get("url", "") or "").strip()
+        if item_url:
+            text_lines.append(f"{line_head}\n{item_url}")
+        else:
+            text_lines.append(line_head)
+
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="◀️", callback_data=f"rmp:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton(text="▶️", callback_data=f"rmp:{page + 1}"))
+        rows.append(nav_row)
+
+    rows.append([
+        InlineKeyboardButton(
+            text=f"🚀 Перевыставить выбранные ({len(selected_set)})",
+            callback_data="rmgo",
+        )
+    ])
+    rows.append([
+        InlineKeyboardButton(text="⬅️ Назад", callback_data="rmback"),
+        InlineKeyboardButton(text="✖️ Отмена", callback_data="menu_cancel"),
+    ])
+
+    return "\n".join(text_lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_relist_report(
+    category_label: str,
+    limit_label: str,
+    summary: dict,
+) -> str:
+    """Формирует подробный отчёт о перевыставлении моих товаров со ссылками на новые карточки и ошибки."""
+    relisted_items = summary.get("relisted_items") or []
+    failed_items = summary.get("failed_items") or []
+    updated_profiles = summary.get("updated_profiles") or []
+
+    lines = [
+        f"♻️ Перевыставление завершено ({category_label}, {limit_label}):",
+        f"• Перевыставлено заново: {len(relisted_items)} шт.",
+        f"• Ошибок: {len(failed_items)} шт.",
+    ]
+    if updated_profiles:
+        lines.append(f"• Обновлены связки в профилях (для аудита): {', '.join(updated_profiles)}")
+
+    if relisted_items:
+        lines.append("")
+        lines.append("✅ Новые выставленные карточки:")
+        for rec in relisted_items:
+            lines.append(format_published_item_line(rec))
+
+    if failed_items:
+        lines.append("")
+        lines.append("❌ Ошибки:")
+        for rec in failed_items:
+            lines.append(format_failed_item_line(rec))
+
+    if summary.get("stopped"):
+        lines.append("")
+        lines.append("⚠️ Перевыставление было приостановлено (капча, потеря сессии или остановка бота).")
+
+    return "\n".join(lines)
 
 
 def build_scan_profiles_inline_keyboard(profiles: list[str]) -> InlineKeyboardMarkup:
@@ -668,6 +944,36 @@ class TgWorkerManager:
             "skip_scan": skip_scan,
         })
 
+    async def enqueue_scan_my_items(
+        self,
+        chat_id: int,
+        user_id: int,
+        on_complete_cb=None,
+    ):
+        await self._task_queue.put({
+            "kind": "scan_my_items",
+            "chat_id": chat_id,
+            "user_id": user_id,
+            "on_complete_cb": on_complete_cb,
+        })
+
+    async def enqueue_relist(
+        self,
+        chat_id: int,
+        limit: int | None = 5,
+        category_key: str = None,
+        item_ids: list[str] = None,
+        my_items: list[dict] = None,
+    ):
+        await self._task_queue.put({
+            "kind": "relist",
+            "chat_id": chat_id,
+            "limit": limit,
+            "category_key": category_key,
+            "item_ids": item_ids,
+            "my_items": my_items,
+        })
+
     async def _send_report(self, chat_id: int | None, text: str):
         if chat_id is None or not text:
             return
@@ -758,6 +1064,41 @@ class TgWorkerManager:
                             selected_item_ids,
                             skip_scan,
                         )
+                    await self._send_report(chat_id, report_text)
+
+                elif kind == "scan_my_items":
+                    user_id = job.get("user_id")
+                    on_complete_cb = job.get("on_complete_cb")
+                    self._current_task_title = "Сканирование моих объявлений (/uk/my/clothes)"
+                    scan_result = await asyncio.to_thread(self._execute_scan_my_items_sync)
+                    if not scan_result.get("ok"):
+                        err_msg = scan_result.get("error") or "❌ Ошибка сканирования /uk/my/clothes."
+                        await self._send_report(chat_id, err_msg)
+                    elif on_complete_cb is not None:
+                        await on_complete_cb(chat_id, user_id, scan_result)
+                    else:
+                        items_found = scan_result.get("items") or []
+                        await self._send_report(
+                            chat_id,
+                            f"✅ Найдено моих активных объявлений: {len(items_found)} шт.",
+                        )
+
+                elif kind == "relist":
+                    limit = job.get("limit")
+                    category_key = job.get("category_key")
+                    item_ids = job.get("item_ids")
+                    my_items = job.get("my_items")
+                    if item_ids is not None:
+                        self._current_task_title = f"Перевыставление моих товаров (выбрано {len(item_ids)} шт.)"
+                    else:
+                        self._current_task_title = f"Перевыставление моих товаров ({limit or 5} самых старых)"
+                    report_text = await asyncio.to_thread(
+                        self._execute_relist_sync,
+                        limit,
+                        category_key,
+                        item_ids,
+                        my_items,
+                    )
                     await self._send_report(chat_id, report_text)
 
             except asyncio.CancelledError:
@@ -1444,6 +1785,144 @@ class TgWorkerManager:
                 browser.close()
             worker_lock.release()
 
+    def _execute_scan_my_items_sync(self) -> dict:
+        """Сканирует активные объявления из моего кабинета /uk/my/clothes."""
+        base_title = "Сканирование моих объявлений (/uk/my/clothes)"
+        worker_lock = InterProcessFileLock(self.lock_path)
+        browser = None
+
+        try:
+            if not self._acquire_chrome_lock_sync(worker_lock, base_title):
+                return {"ok": False, "error": "⏹️ Сканирование отменено (остановка бота).", "items": []}
+
+            browser = BrowserManager(
+                use_secondary_monitor=False,
+                hidden_mode=False,
+                headless=True,
+            )
+            if not browser.is_authorized():
+                return {
+                    "ok": False,
+                    "error": (
+                        "❌ Ошибка авторизации на Shafa.ua!\n"
+                        "Войдите в аккаунт через браузер в main.py и повторите попытку."
+                    ),
+                    "items": [],
+                }
+
+            runner = PipelineRunner(
+                browser=browser,
+                poster=None,
+                parser=None,
+                profile_store=self.profile_store,
+                profile_scanner=ProfileScanner(),
+            )
+            items = runner.scan_my_active_items(headless=True)
+            return {
+                "ok": True,
+                "error": None,
+                "items": items,
+            }
+        finally:
+            if browser is not None:
+                browser.close()
+            worker_lock.release()
+
+    def _execute_relist_sync(
+        self,
+        limit: int | None = 5,
+        category_key: str = None,
+        item_ids: list[str] = None,
+        my_items: list[dict] = None,
+    ) -> str:
+        if category_key and category_key != "__all__":
+            cat_label = format_category_label(category_key)
+        else:
+            cat_label = "Все категории"
+
+        if item_ids is not None:
+            limit_label = f"ручной выбор ({len(item_ids)} шт.)"
+        elif limit is not None:
+            limit_label = f"{limit} самых старых"
+        else:
+            limit_label = "все"
+
+        base_title = f"Перевыставление моих товаров ({cat_label}, {limit_label})"
+        worker_lock = InterProcessFileLock(self.lock_path)
+        browser = None
+        parser = None
+
+        try:
+            if not self._acquire_chrome_lock_sync(worker_lock, base_title):
+                return "⏹️ Перевыставление отменено (остановка бота)."
+
+            prepare_image_folder(SAVE_FOLDER)
+            browser = BrowserManager(
+                use_secondary_monitor=False,
+                hidden_mode=False,
+                headless=True,
+            )
+            if not browser.is_authorized():
+                return (
+                    "❌ Ошибка авторизации на Shafa.ua!\n"
+                    "Войдите в аккаунт через браузер в main.py и повторите попытку."
+                )
+
+            poster = ShafaPoster(
+                use_secondary_monitor=False,
+                hidden_mode=False,
+                browser_manager=browser,
+                headless=True,
+            )
+            parser = ShafaParser()
+            runner = PipelineRunner(
+                browser=browser,
+                poster=poster,
+                parser=parser,
+                profile_store=self.profile_store,
+                prepare_images_fn=prepare_images_for_upload,
+                cropped_folder=CROPPED_FOLDER,
+                profile_scanner=ProfileScanner(),
+            )
+
+            def on_relist_item_start(item, index_num, total_count):
+                self._current_task_title = f"Перевыставление ({index_num}/{total_count})"
+
+            summary = runner.run_my_relist(
+                item_ids=item_ids,
+                category_key=category_key,
+                limit=limit,
+                headless=True,
+                my_items=my_items,
+                use_secondary_monitor=False,
+                hidden_mode=False,
+                should_stop_fn=lambda: self._stopping,
+                on_item_start_fn=on_relist_item_start,
+            )
+
+            if not summary.get("authorized", False):
+                return (
+                    "❌ Ошибка авторизации на Shafa.ua!\n"
+                    "Войдите в аккаунт через браузер в main.py и повторите попытку."
+                )
+
+            if summary.get("total", 0) == 0:
+                return (
+                    f"ℹ️ В категории «{cat_label}» не найдено активных объявлений для перевыставления."
+                )
+
+            return build_relist_report(
+                category_label=cat_label,
+                limit_label=limit_label,
+                summary=summary,
+            )
+        finally:
+            if parser is not None:
+                parser.close()
+            if browser is not None:
+                browser.close()
+            worker_lock.release()
+
 
 def create_bot_router(
     queue_store: TgQueueStore,
@@ -1452,6 +1931,7 @@ def create_bot_router(
     debouncer: LinkDebounceCollector,
     power_controller: PowerSleepController,
     scan_state: ScanSelectionState = None,
+    relist_state: RelistSelectionState = None,
 ) -> Router:
     """Создаёт и настраивает Router со всеми командами, кнопками меню и приёмом ссылок."""
     router = Router()
@@ -1459,6 +1939,10 @@ def create_bot_router(
         state_store = scan_state
     else:
         state_store = ScanSelectionState()
+    if relist_state is not None:
+        relist_store = relist_state
+    else:
+        relist_store = RelistSelectionState()
 
     def _resolve_user_id_from_message(message: Message) -> int:
         if message.from_user is not None:
@@ -1573,6 +2057,57 @@ def create_bot_router(
             reply_markup=kb,
         )
 
+    @router.message(F.text == BTN_RELIST_OLD)
+    async def handle_relist_menu(message: Message):
+        user_id = _resolve_user_id_from_message(message)
+        chat_id = int(message.chat.id)
+        session = relist_store.get(user_id)
+        session["items"] = []
+        session["categories"] = []
+        session["cat_page"] = 0
+        session["category_key"] = None
+        session["category_label"] = "Все категории"
+        session["category_count"] = 0
+        session["manual_items"] = []
+        session["manual_page"] = 0
+        session["selected_ids"] = []
+
+        async def on_my_scan_finished(target_chat_id: int, target_user_id: int, scan_res: dict):
+            scanned_items = scan_res.get("items") or []
+            cats = summarize_my_active_categories(scanned_items)
+            user_sess = relist_store.get(target_user_id)
+            user_sess["items"] = list(scanned_items)
+            user_sess["categories"] = cats
+            user_sess["cat_page"] = 0
+            user_sess["category_key"] = None
+            user_sess["category_label"] = "Все категории"
+            user_sess["category_count"] = len(scanned_items)
+            user_sess["manual_items"] = []
+            user_sess["manual_page"] = 0
+            user_sess["selected_ids"] = []
+
+            cat_text, cat_kb = build_relist_categories_menu(cats, page=0)
+            try:
+                await worker.bot.send_message(
+                    chat_id=target_chat_id,
+                    text=cat_text,
+                    reply_markup=cat_kb,
+                    disable_web_page_preview=True,
+                )
+            except Exception as err:
+                logger.error(f"Не удалось отправить меню моих категорий (chat_id={target_chat_id}): {err}")
+
+        await worker.enqueue_scan_my_items(
+            chat_id=chat_id,
+            user_id=user_id,
+            on_complete_cb=on_my_scan_finished,
+        )
+        await message.answer(
+            "⏳ Сканирую ваши активные объявления (/uk/my/clothes)...\n"
+            "Сразу после завершения откроется выбор категорий.",
+            reply_markup=build_main_menu_keyboard(),
+        )
+
     @router.callback_query(F.data == "noop")
     async def handle_callback_noop(callback: CallbackQuery):
         await callback.answer()
@@ -1581,12 +2116,297 @@ def create_bot_router(
     async def handle_callback_cancel(callback: CallbackQuery):
         user_id = _resolve_user_id_from_callback(callback)
         state_store.clear(user_id)
+        relist_store.clear(user_id)
         if callback.message is not None:
             try:
                 await callback.message.edit_text("✖️ Действие отменено.")
             except Exception:
                 pass
         await callback.answer()
+
+    @router.callback_query(F.data.startswith("rcp:"))
+    async def handle_callback_relist_categories_page(callback: CallbackQuery):
+        raw_data = callback.data or ""
+        parts = raw_data.split(":", 1)
+        if len(parts) < 2 or not parts[1].isdigit():
+            await callback.answer()
+            return
+
+        page = int(parts[1])
+        user_id = _resolve_user_id_from_callback(callback)
+        session = relist_store.get(user_id)
+        categories = session.get("categories") or []
+        if not categories:
+            await callback.answer("Сессия устарела, нажмите «♻️ Поднять старые» заново", show_alert=True)
+            return
+
+        session["cat_page"] = page
+        text, kb = build_relist_categories_menu(categories, page=page)
+        if callback.message is not None:
+            await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer()
+
+    @router.callback_query(F.data == "rc:all")
+    async def handle_callback_relist_category_all(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        session = relist_store.get(user_id)
+        all_items = session.get("items") or []
+        if not all_items:
+            await callback.answer("Сессия устарела, нажмите «♻️ Поднять старые» заново", show_alert=True)
+            return
+
+        session["category_key"] = None
+        session["category_label"] = "Все категории"
+        session["category_count"] = len(all_items)
+        session["manual_items"] = []
+        session["manual_page"] = 0
+        session["selected_ids"] = []
+
+        text, kb = build_relist_limit_menu("Все категории", len(all_items))
+        if callback.message is not None:
+            await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("rc:"))
+    async def handle_callback_relist_category_idx(callback: CallbackQuery):
+        raw_data = callback.data or ""
+        parts = raw_data.split(":", 1)
+        if len(parts) < 2 or not parts[1].isdigit():
+            await callback.answer("Некорректная категория", show_alert=True)
+            return
+
+        cat_idx = int(parts[1])
+        user_id = _resolve_user_id_from_callback(callback)
+        session = relist_store.get(user_id)
+        categories = session.get("categories") or []
+        all_items = session.get("items") or []
+        if not all_items or cat_idx < 0 or cat_idx >= len(categories):
+            await callback.answer("Сессия устарела, нажмите «♻️ Поднять старые» заново", show_alert=True)
+            return
+
+        chosen_cat = categories[cat_idx]
+        cat_key = chosen_cat.get("category_key")
+        cat_label = chosen_cat.get("category_label") or format_category_label(cat_key)
+        cat_items = filter_my_active_items(all_items, category_key=cat_key)
+
+        session["category_key"] = cat_key
+        session["category_label"] = cat_label
+        session["category_count"] = len(cat_items)
+        session["manual_items"] = []
+        session["manual_page"] = 0
+        session["selected_ids"] = []
+
+        text, kb = build_relist_limit_menu(cat_label, len(cat_items))
+        if callback.message is not None:
+            await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer()
+
+    @router.callback_query(F.data == "rl:back")
+    async def handle_callback_relist_limit_back(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        session = relist_store.get(user_id)
+        categories = session.get("categories") or []
+        if not categories:
+            await callback.answer("Сессия устарела, нажмите «♻️ Поднять старые» заново", show_alert=True)
+            return
+
+        page = int(session.get("cat_page", 0))
+        text, kb = build_relist_categories_menu(categories, page=page)
+        if callback.message is not None:
+            await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer()
+
+    @router.callback_query(F.data == "rl:man")
+    async def handle_callback_relist_manual(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        session = relist_store.get(user_id)
+        all_items = session.get("items") or []
+        if not all_items:
+            await callback.answer("Сессия устарела, нажмите «♻️ Поднять старые» заново", show_alert=True)
+            return
+
+        cat_key = session.get("category_key")
+        cat_label = session.get("category_label") or "Все категории"
+        items = filter_my_active_items(all_items, category_key=cat_key)
+        session["manual_items"] = items
+        session["manual_page"] = 0
+        session["selected_ids"] = []
+
+        text, kb = build_relist_manual_selection_menu(
+            category_label=cat_label,
+            items=items,
+            selected_ids=[],
+            page=0,
+        )
+        if callback.message is not None:
+            await callback.message.edit_text(
+                text,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("rmt:"))
+    async def handle_callback_relist_manual_toggle(callback: CallbackQuery):
+        raw_data = callback.data or ""
+        parts = raw_data.split(":", 1)
+        if len(parts) < 2 or not parts[1].isdigit():
+            await callback.answer()
+            return
+
+        item_idx = int(parts[1])
+        user_id = _resolve_user_id_from_callback(callback)
+        session = relist_store.get(user_id)
+        items = session.get("manual_items") or []
+        if item_idx < 0 or item_idx >= len(items):
+            await callback.answer("Сессия устарела, откройте выбор заново", show_alert=True)
+            return
+
+        target_item_id = str(items[item_idx].get("item_id", "") or "")
+        selected_ids = list(session.get("selected_ids") or [])
+        if target_item_id in selected_ids:
+            new_selected = []
+            for sid in selected_ids:
+                if sid != target_item_id:
+                    new_selected.append(sid)
+            selected_ids = new_selected
+        else:
+            if target_item_id:
+                selected_ids.append(target_item_id)
+        session["selected_ids"] = selected_ids
+
+        cat_label = session.get("category_label") or "Все категории"
+        page = int(session.get("manual_page", 0))
+        text, kb = build_relist_manual_selection_menu(
+            category_label=cat_label,
+            items=items,
+            selected_ids=selected_ids,
+            page=page,
+        )
+        if callback.message is not None:
+            await callback.message.edit_text(
+                text,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("rmp:"))
+    async def handle_callback_relist_manual_page(callback: CallbackQuery):
+        raw_data = callback.data or ""
+        parts = raw_data.split(":", 1)
+        if len(parts) < 2 or not parts[1].isdigit():
+            await callback.answer()
+            return
+
+        page = int(parts[1])
+        user_id = _resolve_user_id_from_callback(callback)
+        session = relist_store.get(user_id)
+        items = session.get("manual_items") or []
+        if not items:
+            await callback.answer("Сессия устарела, откройте выбор заново", show_alert=True)
+            return
+
+        session["manual_page"] = page
+        cat_label = session.get("category_label") or "Все категории"
+        selected_ids = list(session.get("selected_ids") or [])
+        text, kb = build_relist_manual_selection_menu(
+            category_label=cat_label,
+            items=items,
+            selected_ids=selected_ids,
+            page=page,
+        )
+        if callback.message is not None:
+            await callback.message.edit_text(
+                text,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data == "rmback")
+    async def handle_callback_relist_manual_back(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        session = relist_store.get(user_id)
+        cat_label = session.get("category_label") or "Все категории"
+        cat_count = len(session.get("manual_items") or [])
+        text, kb = build_relist_limit_menu(cat_label, cat_count)
+        if callback.message is not None:
+            await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer()
+
+    @router.callback_query(F.data == "rmgo")
+    async def handle_callback_relist_manual_submit(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        chat_id = _resolve_chat_id_from_callback(callback)
+        session = relist_store.get(user_id)
+        selected_ids = list(session.get("selected_ids") or [])
+        all_items = list(session.get("items") or [])
+        if not all_items:
+            await callback.answer("Сессия устарела, нажмите «♻️ Поднять старые» заново", show_alert=True)
+            return
+
+        if len(selected_ids) == 0:
+            await callback.answer("Выберите хотя бы один товар", show_alert=True)
+            return
+
+        cat_key = session.get("category_key")
+        cat_label = session.get("category_label") or "Все категории"
+
+        if chat_id is not None:
+            await worker.enqueue_relist(
+                chat_id=chat_id,
+                limit=None,
+                category_key=cat_key,
+                item_ids=selected_ids,
+                my_items=all_items,
+            )
+
+        if callback.message is not None:
+            await callback.message.edit_text(
+                f"⏳ Ручное перевыставление поставлено в очередь воркера:\n"
+                f"• Категория: {cat_label}\n"
+                f"• Выбрано товаров: {len(selected_ids)} шт."
+            )
+        await callback.answer("Задача добавлена")
+
+    @router.callback_query(F.data.in_(("rl:5", "rl:10", "rl:20")))
+    async def handle_callback_relist_run(callback: CallbackQuery):
+        user_id = _resolve_user_id_from_callback(callback)
+        chat_id = _resolve_chat_id_from_callback(callback)
+        session = relist_store.get(user_id)
+        all_items = list(session.get("items") or [])
+        if not all_items:
+            await callback.answer("Сессия устарела, нажмите «♻️ Поднять старые» заново", show_alert=True)
+            return
+
+        raw_data = callback.data or ""
+        if raw_data == "rl:5":
+            limit_val = 5
+        elif raw_data == "rl:10":
+            limit_val = 10
+        else:
+            limit_val = 20
+
+        cat_key = session.get("category_key")
+        cat_label = session.get("category_label") or "Все категории"
+
+        if chat_id is not None:
+            await worker.enqueue_relist(
+                chat_id=chat_id,
+                limit=limit_val,
+                category_key=cat_key,
+                item_ids=None,
+                my_items=all_items,
+            )
+
+        if callback.message is not None:
+            await callback.message.edit_text(
+                f"⏳ Перевыставление старых товаров поставлено в очередь воркера:\n"
+                f"• Категория: {cat_label}\n"
+                f"• Количество: {limit_val} самых старых"
+            )
+        await callback.answer("Задача добавлена")
 
     @router.callback_query(F.data == "scan_back")
     async def handle_callback_scan_back(callback: CallbackQuery):
