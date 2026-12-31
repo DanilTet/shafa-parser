@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime
 
@@ -30,6 +31,137 @@ from src.utils.logger import logger
 
 DONOR_HASH_CACHE_KEY = "_donor_image_hashes"
 _INITIAL_HASH_ON_PUBLISH_FLAG = HASH_IMAGES_ON_PUBLISH
+
+MY_ITEMS_META_PATH = os.path.join(app_config.DATA_DIR, "my_items_meta.json")
+_MY_ITEMS_META_LOCK = threading.Lock()
+
+
+def _resolve_my_items_meta_path(meta_path: str = None) -> str:
+    if meta_path is not None and str(meta_path).strip() != "":
+        return str(meta_path).strip()
+    return MY_ITEMS_META_PATH
+
+
+def _read_my_items_meta_unlocked(target_path: str) -> dict:
+    if not target_path or not os.path.isfile(target_path):
+        return {}
+    try:
+        with open(target_path, "r", encoding="utf-8") as meta_file:
+            raw_data = json.load(meta_file)
+        if isinstance(raw_data, dict):
+            return raw_data
+    except Exception as err:
+        logger.debug(f"load_my_items_meta: не удалось прочитать {target_path}: {err}")
+    return {}
+
+
+def _write_my_items_meta_unlocked(data: dict, target_path: str) -> None:
+    parent_dir = os.path.dirname(target_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = target_path + ".tmp"
+    last_err = None
+    for attempt in range(SAVE_PROFILE_MAX_RETRIES):
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as tmp_file:
+                json.dump(data, tmp_file, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, target_path)
+            return
+        except Exception as err:
+            last_err = err
+            if attempt < SAVE_PROFILE_MAX_RETRIES - 1:
+                time.sleep(SAVE_PROFILE_RETRY_DELAY)
+    if last_err is not None:
+        logger.warning(f"save_my_items_meta: ошибка записи {target_path}: {last_err}")
+
+
+def load_my_items_meta(meta_path: str = None) -> dict:
+    """Потокобезопасно загружает локальную БД дат публикации data/my_items_meta.json."""
+    target_path = _resolve_my_items_meta_path(meta_path)
+    with _MY_ITEMS_META_LOCK:
+        return dict(_read_my_items_meta_unlocked(target_path))
+
+
+def save_my_item_published_date(
+    item_id,
+    published_at: str = None,
+    published_date: str = None,
+    likes_count: int = None,
+    meta_path: str = None,
+) -> dict | None:
+    """
+    Потокобезопасно и атомарно сохраняет дату публикации товара в data/my_items_meta.json.
+    Хранит по ключу str(item_id): published_at (ISO), published_date (DD.MM.YYYY) и опционально likes_count.
+    """
+    if item_id is None:
+        return None
+    item_key = str(item_id).strip()
+    if not item_key:
+        return None
+
+    iso_val = ""
+    if published_at is not None:
+        iso_val = str(published_at).strip()
+
+    dmy_val = ""
+    if published_date is not None:
+        dmy_val = str(published_date).strip()
+
+    if not iso_val and not dmy_val:
+        now_dt = datetime.now()
+        iso_val = now_dt.isoformat(timespec="seconds")
+        dmy_val = now_dt.strftime("%d.%m.%Y")
+    elif iso_val and not dmy_val:
+        iso_date_match = re.match(r"^(\d{4})-(\d{2})-(\d{2})", iso_val)
+        if iso_date_match:
+            dmy_val = f"{iso_date_match.group(3)}.{iso_date_match.group(2)}.{iso_date_match.group(1)}"
+    elif dmy_val and not iso_val:
+        dmy_match = re.match(r"^(\d{2})\.(\d{2})\.(\d{4})$", dmy_val)
+        if dmy_match:
+            iso_val = f"{dmy_match.group(3)}-{dmy_match.group(2)}-{dmy_match.group(1)}"
+
+    target_path = _resolve_my_items_meta_path(meta_path)
+    with _MY_ITEMS_META_LOCK:
+        meta_data = _read_my_items_meta_unlocked(target_path)
+        existing = meta_data.get(item_key)
+        if isinstance(existing, dict):
+            record = dict(existing)
+        else:
+            record = {}
+
+        if iso_val:
+            record["published_at"] = iso_val
+        if dmy_val:
+            record["published_date"] = dmy_val
+        if likes_count is not None:
+            try:
+                parsed_likes = int(likes_count)
+                if parsed_likes >= 0:
+                    record["likes_count"] = parsed_likes
+            except (ValueError, TypeError):
+                pass
+
+        meta_data[item_key] = record
+        _write_my_items_meta_unlocked(meta_data, target_path)
+        return dict(record)
+
+
+def remove_my_item_meta(item_id, meta_path: str = None) -> bool:
+    """Потокобезопасно удаляет запись товара из data/my_items_meta.json."""
+    if item_id is None:
+        return False
+    item_key = str(item_id).strip()
+    if not item_key:
+        return False
+
+    target_path = _resolve_my_items_meta_path(meta_path)
+    with _MY_ITEMS_META_LOCK:
+        meta_data = _read_my_items_meta_unlocked(target_path)
+        if item_key not in meta_data:
+            return False
+        del meta_data[item_key]
+        _write_my_items_meta_unlocked(meta_data, target_path)
+        return True
 
 
 class ProfileStore:

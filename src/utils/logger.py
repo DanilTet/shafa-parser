@@ -1,15 +1,65 @@
 import logging
 import os
+import re
 import sys
 from logging.handlers import RotatingFileHandler
 
 from src.config import LOG_BACKUP_COUNT, LOG_DIR, LOG_FILE_PATH, LOG_MAX_BYTES
+
+_EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F1E0-\U0001F1FF"
+    "\U0001F300-\U0001F5FF"
+    "\U0001F600-\U0001F64F"
+    "\U0001F680-\U0001F6FF"
+    "\U0001F700-\U0001F77F"
+    "\U0001F780-\U0001F7FF"
+    "\U0001F800-\U0001F8FF"
+    "\U0001F900-\U0001F9FF"
+    "\U0001FA00-\U0001FAFF"
+    "\u2300-\u23FF"
+    "\u2600-\u26FF"
+    "\u2700-\u27BF"
+    "\uFE0E\uFE0F\u200D"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def strip_emojis(text: str) -> str:
+    """Удаляет эмодзи и лишние пробелы из строки лога, делая вывод сухим и читаемым."""
+    if not isinstance(text, str) or not text:
+        return text
+    cleaned = _EMOJI_PATTERN.sub("", text)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    lines = cleaned.splitlines()
+    normalized_lines = []
+    for line in lines:
+        normalized_lines.append(line.lstrip(" "))
+    return "\n".join(normalized_lines)
+
+
+class StripEmojiFilter(logging.Filter):
+    """Фильтр логгера: очищает эмодзи во всех сообщениях (консоль, файл, GUI)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = strip_emojis(record.msg)
+        return True
 
 
 def setup_logger():
     # Создаем логгер с именем нашего проекта
     project_logger = logging.getLogger("ShafaParser")
     project_logger.setLevel(logging.DEBUG)
+
+    has_emoji_filter = False
+    for existing_filter in project_logger.filters:
+        if isinstance(existing_filter, StripEmojiFilter):
+            has_emoji_filter = True
+            break
+    if not has_emoji_filter:
+        project_logger.addFilter(StripEmojiFilter())
 
     # Чтобы обработчики не дублировались при повторном импорте
     if project_logger.handlers:

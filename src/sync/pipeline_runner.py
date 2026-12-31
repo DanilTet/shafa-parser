@@ -12,6 +12,7 @@
 """
 import concurrent.futures
 from datetime import datetime
+import os
 import random
 import re
 import time
@@ -19,6 +20,7 @@ import requests
 from selenium.webdriver.common.by import By
 
 import src.config as app_config
+from src.api.shafa_graphql import ShafaGraphQLClient
 from src.config import (
     CROPPED_FOLDER,
     HASH_IMAGES_ON_PUBLISH,
@@ -39,7 +41,12 @@ from src.sync.category_utils import (
     parse_category_from_url,
 )
 from src.sync.matching import normalize_slug
-from src.sync.profile_store import ProfileStore
+from src.sync.profile_store import (
+    ProfileStore,
+    load_my_items_meta,
+    remove_my_item_meta,
+    save_my_item_published_date,
+)
 from src.utils.file_utils import save_product_to_json, save_product_to_txt
 from src.utils.image_hash_utils import compute_gallery_phashes_from_files, get_gallery_phashes
 from src.utils.image_utils import prepare_images_for_upload
@@ -441,10 +448,157 @@ def fetch_my_item_live_stats(url: str, cookies=None, timeout: float = 8.0) -> di
         if getattr(resp, "status_code", 0) != 200:
             return empty_res
         raw_html = getattr(resp, "text", "")
-        return parse_my_item_live_stats_from_html(raw_html)
+        parsed = parse_my_item_live_stats_from_html(raw_html)
+        if parsed.get("published_date") or parsed.get("published_at"):
+            live_item_id = extract_shafa_item_id(target_url)
+            if live_item_id:
+                save_my_item_published_date(
+                    live_item_id,
+                    published_at=parsed.get("published_at"),
+                    published_date=parsed.get("published_date"),
+                    likes_count=parsed.get("likes_count"),
+                )
+        return parsed
     except Exception as err:
         logger.debug(f"fetch_my_item_live_stats({target_url}): {err}")
         return empty_res
+
+
+_MY_ITEMS_DATES_GRAPHQL_QUERY = """
+query GetMyProductsDates($first: Int!, $after: String) {
+  viewer {
+    products(first: $first, after: $after) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      edges {
+        node {
+          id
+          createdAt
+          likes
+          isOutOfStock
+        }
+      }
+    }
+  }
+}
+""".strip()
+
+
+def fetch_my_items_meta_via_graphql(cookies_path: str = None) -> dict:
+    """
+    Быстро (за 1-3 сек) подтягивает точные даты создания (createdAt) и лайки (likes)
+    всех активных объявлений аккаунта через Shafa GraphQL API и сохраняет их в data/my_items_meta.json.
+    При любой ошибке сети/авторизации возвращает пустой словарь для мягкого фоллбэка на локальную БД.
+    """
+    resolved_cookies = cookies_path
+    if not resolved_cookies:
+        resolved_cookies = os.path.join(app_config.DATA_DIR, "shafa_api_cookies.json")
+    if not resolved_cookies or not os.path.isfile(resolved_cookies):
+        return {}
+
+    fetched_map = {}
+    client = None
+    try:
+        client = ShafaGraphQLClient()
+        client.load_cookies_from_file(resolved_cookies)
+
+        after_cursor = None
+        max_pages = 30
+        for _page_idx in range(max_pages):
+            variables = {"first": 100}
+            if after_cursor:
+                variables["after"] = after_cursor
+            data = client._post_graphql(
+                "GetMyProductsDates",
+                _MY_ITEMS_DATES_GRAPHQL_QUERY,
+                variables,
+            )
+            viewer_obj = data.get("viewer")
+            if not isinstance(viewer_obj, dict):
+                break
+            prods_obj = viewer_obj.get("products")
+            if not isinstance(prods_obj, dict):
+                break
+            edges = prods_obj.get("edges")
+            if not isinstance(edges, list) or len(edges) == 0:
+                break
+
+            for edge in edges:
+                if not isinstance(edge, dict):
+                    continue
+                node = edge.get("node")
+                if not isinstance(node, dict):
+                    continue
+                if node.get("isOutOfStock") is True:
+                    continue
+                if node.get("isRejected") is True:
+                    continue
+
+                raw_node_status = str(node.get("status", "") or "").strip().lower()
+                if "reject" in raw_node_status or "відхил" in raw_node_status or "отклон" in raw_node_status:
+                    continue
+
+                raw_pid = node.get("id")
+                raw_created = node.get("createdAt")
+                if raw_pid is None or not raw_created:
+                    continue
+                pid_str = str(raw_pid).strip()
+                created_str = str(raw_created).strip()
+                if not pid_str or len(created_str) < 10:
+                    continue
+
+                clean_iso = created_str[:19]
+                dmy_str = f"{created_str[8:10]}.{created_str[5:7]}.{created_str[0:4]}"
+                raw_likes = node.get("likes")
+                likes_val = None
+                if raw_likes is not None:
+                    try:
+                        parsed_likes = int(raw_likes)
+                        if parsed_likes >= 0:
+                            likes_val = parsed_likes
+                    except (ValueError, TypeError):
+                        likes_val = None
+
+                save_my_item_published_date(
+                    pid_str,
+                    published_at=clean_iso,
+                    published_date=dmy_str,
+                    likes_count=likes_val,
+                )
+                fetched_map[pid_str] = {
+                    "published_at": clean_iso,
+                    "published_date": dmy_str,
+                    "likes_count": likes_val,
+                }
+
+            page_info = prods_obj.get("pageInfo")
+            if not isinstance(page_info, dict):
+                break
+            if not page_info.get("hasNextPage"):
+                break
+            next_cursor = page_info.get("endCursor")
+            if not next_cursor:
+                break
+            after_cursor = next_cursor
+            time.sleep(0.1)
+
+        if fetched_map:
+            logger.info(
+                f"⚡ [GraphQL] Подтянуты точные даты и лайки для {len(fetched_map)} моих объявлений."
+            )
+    except Exception as err:
+        logger.debug(f"fetch_my_items_meta_via_graphql: фоллбэк на локальный my_items_meta.json ({err})")
+        return {}
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    return fetched_map
 
 
 def summarize_my_active_categories(items: list[dict]) -> list[dict]:
@@ -1067,6 +1221,9 @@ class PipelineRunner:
                     processed += 1
                     batch_filled_count += 1
 
+                    if auto_publish and my_item_id:
+                        save_my_item_published_date(my_item_id)
+
                     published_record = {
                         "donor_url": url,
                         "donor_item_id": resolved_donor_id,
@@ -1250,6 +1407,19 @@ class PipelineRunner:
             final_avg_time = round(total_time / measured_items, 2)
         else:
             final_avg_time = 0.0
+
+        run_state_label = "завершено"
+        if stopped:
+            run_state_label = "остановлено"
+
+        logger.info("------------------------------------------------------------")
+        logger.info(
+            f"ИТОГО ({run_state_label}): обработано {processed}/{total_items_count} | "
+            f"выставлено успешно: {success} | ошибок: {failed} | "
+            f"пропущено: {skipped} | отклонено: {len(rejected_items)} | "
+            f"среднее время: {final_avg_time}s"
+        )
+        logger.info("------------------------------------------------------------")
 
         return {
             "total": total_items_count,
@@ -1762,6 +1932,11 @@ class PipelineRunner:
                     new_my_item_id = extract_shafa_item_id(new_url)
                     now_iso = datetime.now().isoformat(timespec="seconds")
 
+                    if old_my_item_id:
+                        remove_my_item_meta(old_my_item_id)
+                    if new_my_item_id:
+                        save_my_item_published_date(new_my_item_id, published_at=now_iso)
+
                     computed_my_hashes = None
                     if self._is_hash_images_on_publish_enabled():
                         if processed_images:
@@ -1973,6 +2148,19 @@ class PipelineRunner:
         if not raw_listings:
             return []
 
+        api_meta_map = {}
+        try:
+            api_meta_map = fetch_my_items_meta_via_graphql()
+        except Exception as err:
+            logger.debug(f"scan_my_active_items: GraphQL meta fallback ({err})")
+            api_meta_map = {}
+
+        meta_map = load_my_items_meta()
+        if isinstance(api_meta_map, dict):
+            for meta_pid, meta_val in api_meta_map.items():
+                if isinstance(meta_val, dict):
+                    meta_map[str(meta_pid)] = meta_val
+
         enriched = []
         seen_ids = set()
         for orig_idx, raw in enumerate(raw_listings):
@@ -2037,11 +2225,39 @@ class PipelineRunner:
             else:
                 pub_at_str = None
 
+            short_date_str = str(raw.get("published_date", "") or "").strip()
+
+            meta_entry = meta_map.get(item_id_str)
+            if isinstance(meta_entry, dict):
+                meta_status_low = str(meta_entry.get("status", "") or "").strip().lower()
+                if (
+                    meta_entry.get("is_rejected") is True
+                    or "reject" in meta_status_low
+                    or "відхил" in meta_status_low
+                    or "отклон" in meta_status_low
+                ):
+                    continue
+                if not pub_at_str:
+                    meta_pub_at = meta_entry.get("published_at")
+                    if meta_pub_at is not None and str(meta_pub_at).strip() != "":
+                        pub_at_str = str(meta_pub_at).strip()
+                if not short_date_str:
+                    meta_pub_date = meta_entry.get("published_date")
+                    if meta_pub_date is not None and str(meta_pub_date).strip() != "":
+                        short_date_str = str(meta_pub_date).strip()
+                if likes_val is None and meta_entry.get("likes_count") is not None:
+                    try:
+                        meta_likes = int(meta_entry.get("likes_count"))
+                        if meta_likes >= 0:
+                            likes_val = meta_likes
+                    except (ValueError, TypeError):
+                        pass
+
             parsed_dt = parse_published_at_datetime(pub_at_str)
-            if parsed_dt is not None:
+            if parsed_dt is None and short_date_str:
+                parsed_dt = parse_published_at_datetime(short_date_str)
+            if not short_date_str and parsed_dt is not None:
                 short_date_str = parsed_dt.strftime("%d.%m.%Y")
-            else:
-                short_date_str = ""
 
             cat_key, cat_label = parse_category_from_url(url_str, title=title_str)
 
@@ -2331,6 +2547,11 @@ class PipelineRunner:
 
                     now_iso = datetime.now().isoformat(timespec="seconds")
 
+                    if old_my_item_id:
+                        remove_my_item_meta(old_my_item_id)
+                    if new_my_item_id:
+                        save_my_item_published_date(new_my_item_id, published_at=now_iso)
+
                     computed_my_hashes = None
                     if self._is_hash_images_on_publish_enabled():
                         if processed_images:
@@ -2457,6 +2678,18 @@ class PipelineRunner:
             final_avg_time = round(total_time / measured_items, 2)
         else:
             final_avg_time = 0.0
+
+        relist_state_label = "завершено"
+        if stopped:
+            relist_state_label = "остановлено"
+
+        logger.info("------------------------------------------------------------")
+        logger.info(
+            f"ИТОГО перевыставление ({relist_state_label}): обработано {processed}/{total_items} | "
+            f"перевыставлено успешно: {len(relisted_items)} | ошибок: {len(failed_items)} | "
+            f"отклонено: {len(rejected_items)} | среднее время: {final_avg_time}s"
+        )
+        logger.info("------------------------------------------------------------")
 
         return {
             "category_key": category_key,

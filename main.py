@@ -31,7 +31,7 @@ from src.sync.pipeline_runner import (
     format_short_published_date,
     summarize_my_active_categories,
 )
-from src.sync.profile_store import ProfileStore
+from src.sync.profile_store import ProfileStore, load_my_items_meta
 from src.sync.sold_checker import SoldChecker
 from src.publisher.poster import ShafaPoster
 from src.utils.display_utils import prevent_sleep, allow_sleep
@@ -1009,12 +1009,27 @@ class ShafaApp(ctk.CTk):
         else:
             self.relist_next_page_btn.configure(state="disabled")
 
+        local_meta_map = load_my_items_meta()
+
         for idx in range(start_idx, end_idx):
             item = filtered[idx]
             item_id = str(item.get("item_id", "") or "").strip()
             item_url = str(item.get("url", "") or "").strip()
             image_url = str(item.get("image_url", "") or "").strip()
             full_url = self._build_full_shafa_item_url(item_url, item_id=item_id)
+
+            local_meta = local_meta_map.get(item_id)
+            if isinstance(local_meta, dict):
+                if not str(item.get("published_date", "") or "").strip():
+                    meta_date = str(local_meta.get("published_date", "") or "").strip()
+                    if meta_date:
+                        item["published_date"] = meta_date
+                if not item.get("published_at"):
+                    meta_at = local_meta.get("published_at")
+                    if meta_at is not None and str(meta_at).strip() != "":
+                        item["published_at"] = str(meta_at).strip()
+                if item.get("likes_count") is None and local_meta.get("likes_count") is not None:
+                    item["likes_count"] = local_meta.get("likes_count")
 
             cached_live = self.relist_live_stats_cache.get(item_id)
             if isinstance(cached_live, dict):
@@ -1082,7 +1097,14 @@ class ShafaApp(ctk.CTk):
                     generation=current_gen,
                 )
 
-            if cached_live is None and full_url:
+            has_published_date = False
+            if str(item.get("published_date", "") or "").strip():
+                has_published_date = True
+            elif format_short_published_date(item.get("published_at")):
+                has_published_date = True
+
+            needs_likes_refresh = item.get("likes_count") is None
+            if cached_live is None and full_url and (not has_published_date or needs_likes_refresh):
                 self._schedule_relist_live_stats_load(
                     item=item,
                     full_url=full_url,

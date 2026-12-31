@@ -2128,7 +2128,221 @@ def test_deactivate_my_item_treats_rejected_as_inactive_and_scanner_filters_reje
     )
     runner._ensure_initial_authorization = MagicMock(return_value=True)
 
-    active_items = runner.scan_my_active_items()
+    with patch("src.sync.pipeline_runner.fetch_my_items_meta_via_graphql", return_value={}):
+        active_items = runner.scan_my_active_items()
     assert len(active_items) == 1
     assert active_items[0]["item_id"] == "1001"
+
+
+def test_my_items_meta_saves_on_publish_relist_live_and_hydrates_scan(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    meta_file = tmp_path / "my_items_meta.json"
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+    monkeypatch.setattr(profile_store_module, "MY_ITEMS_META_PATH", str(meta_file))
+
+    store = ProfileStore()
+    parser = MagicMock()
+    parser.parse_item.return_value = Product(
+        title="Светр",
+        price="450",
+        description="Опис",
+        condition="Ідеальний",
+        brand="Zara",
+        downloaded_images=[],
+    )
+    poster = MagicMock()
+    poster.publish.return_value = "https://shafa.ua/uk/item/9001001-svetr"
+    poster.deactivate_my_item.return_value = True
+    browser = MagicMock()
+    browser.driver = None
+
+    runner = PipelineRunner(
+        browser=browser,
+        parser=parser,
+        poster=poster,
+        profile_store=store,
+        prepare_images_fn=lambda imgs, folder: [],
+        state_path=str(tmp_path / "state.json"),
+    )
+    runner._ensure_initial_authorization = MagicMock(return_value=True)
+
+    # 1. Успешная публикация сохраняет дату в my_items_meta.json
+    with patch("src.sync.pipeline_runner.POST_PUBLISH_STATUS_CHECK_DELAY", 0.0):
+        with patch("src.sync.pipeline_runner.check_published_item_status", return_value="active"):
+            pub_summary = runner.run_manual_urls(
+                urls=["https://shafa.ua/uk/women/7001001-svetr"],
+                auto_publish=True,
+            )
+    assert pub_summary["success"] == 1
+    meta_after_pub = profile_store_module.load_my_items_meta()
+    assert "9001001" in meta_after_pub
+    assert meta_after_pub["9001001"].get("published_at")
+    assert meta_after_pub["9001001"].get("published_date")
+
+    # 2. Перевыставление удаляет старый ID (9001001) и сохраняет новый ID (9002002)
+    poster.publish.return_value = "https://shafa.ua/uk/item/9002002-svetr"
+    with patch("src.sync.pipeline_runner.POST_PUBLISH_STATUS_CHECK_DELAY", 0.0):
+        with patch("src.sync.pipeline_runner.check_published_item_status", return_value="active"):
+            relist_summary = runner.run_my_relist(
+                my_items=[
+                    {
+                        "item_id": "9001001",
+                        "url": "https://shafa.ua/uk/item/9001001-svetr",
+                        "title": "Светр",
+                        "price": "450",
+                        "category_key": "women/kofty",
+                    }
+                ],
+                limit=1,
+            )
+    assert relist_summary["relisted"] == 1
+    meta_after_relist = profile_store_module.load_my_items_meta()
+    assert "9001001" not in meta_after_relist
+    assert "9002002" in meta_after_relist
+    assert meta_after_relist["9002002"].get("published_date")
+
+    # 3. fetch_my_item_live_stats также сохраняет дату в my_items_meta.json
+    live_html = "<div><span>Опубліковано 05.10.2026</span><span>Подобається: 7</span></div>"
+    with patch(
+        "src.sync.pipeline_runner.requests.get",
+        return_value=SimpleNamespace(status_code=200, text=live_html),
+    ):
+        live_res = fetch_my_item_live_stats("https://shafa.ua/uk/women/9003003-plattya")
+    assert live_res["published_date"] == "05.10.2026"
+    meta_after_live = profile_store_module.load_my_items_meta()
+    assert "9003003" in meta_after_live
+    assert meta_after_live["9003003"]["published_date"] == "05.10.2026"
+    assert meta_after_live["9003003"]["likes_count"] == 7
+
+    # 4. scan_my_active_items подхватывает даты из my_items_meta.json без live-запросов
+    scanner = MagicMock()
+    scanner.scan_target_account_listings.return_value = [
+        {
+            "item_id": "9002002",
+            "url": "https://shafa.ua/uk/item/9002002-svetr",
+            "title": "Светр",
+            "price": "450",
+        },
+        {
+            "item_id": "9003003",
+            "url": "https://shafa.ua/uk/women/9003003-plattya",
+            "title": "Плаття",
+            "price": "600",
+        },
+    ]
+    browser.driver = MagicMock()
+    runner.profile_scanner = scanner
+    with patch("src.sync.pipeline_runner.fetch_my_items_meta_via_graphql", return_value={}):
+        scanned = runner.scan_my_active_items()
+    assert len(scanned) == 2
+
+    scanned_by_id = {}
+    for entry in scanned:
+        scanned_by_id[entry["item_id"]] = entry
+
+    assert scanned_by_id["9002002"]["published_date"] == meta_after_relist["9002002"]["published_date"]
+    assert scanned_by_id["9003003"]["published_date"] == "05.10.2026"
+    assert scanned_by_id["9003003"]["published_at"] == "2026-10-05"
+    assert scanned_by_id["9003003"]["likes_count"] == 7
+
+
+def test_scan_my_active_items_graphql_meta_and_fallback(tmp_path, monkeypatch):
+    meta_file = tmp_path / "my_items_meta.json"
+    monkeypatch.setattr(profile_store_module, "MY_ITEMS_META_PATH", str(meta_file))
+
+    profile_store_module.save_my_item_published_date(
+        "5501",
+        published_at="2025-04-06T12:00:00",
+        published_date="06.04.2025",
+        likes_count=2,
+    )
+
+    scanner = MagicMock()
+    scanner.scan_target_account_listings.return_value = [
+        {
+            "item_id": "5501",
+            "url": "https://shafa.ua/uk/women/5501-old-item",
+            "title": "Старый товар",
+            "price": "300",
+        },
+        {
+            "item_id": "5502",
+            "url": "https://shafa.ua/uk/women/5502-rejected-item",
+            "title": "Отклонённый товар",
+            "price": "350",
+            "status": "Відхилено",
+        },
+        {
+            "item_id": "5503",
+            "url": "https://shafa.ua/uk/women/5503-new-item",
+            "title": "Новый товар",
+            "price": "400",
+        },
+    ]
+
+    browser = MagicMock()
+    browser.driver = MagicMock()
+    runner = PipelineRunner(
+        browser=browser,
+        parser=MagicMock(),
+        poster=MagicMock(),
+        profile_store=ProfileStore(),
+        profile_scanner=scanner,
+        state_path=str(tmp_path / "state.json"),
+    )
+    runner._ensure_initial_authorization = MagicMock(return_value=True)
+
+    # 1. GraphQL API отдаёт свежие даты и лайки; Відхилено отфильтровывается
+    gql_data = {
+        "5501": {
+            "published_at": "2025-04-06T12:00:00",
+            "published_date": "06.04.2025",
+            "likes_count": 5,
+        },
+        "5503": {
+            "published_at": "2026-12-30T10:00:00",
+            "published_date": "30.12.2026",
+            "likes_count": 1,
+        },
+    }
+    with patch("src.sync.pipeline_runner.fetch_my_items_meta_via_graphql", return_value=gql_data):
+        res_api = runner.scan_my_active_items()
+
+    assert len(res_api) == 2
+    assert res_api[0]["item_id"] == "5501"
+    assert res_api[0]["published_date"] == "06.04.2025"
+    assert res_api[0]["likes_count"] == 5
+    assert res_api[1]["item_id"] == "5503"
+    assert res_api[1]["published_date"] == "30.12.2026"
+    assert res_api[1]["likes_count"] == 1
+
+    # 2. Фоллбэк при ошибке GraphQL API: даты подхватываются из локального my_items_meta.json
+    with patch(
+        "src.sync.pipeline_runner.fetch_my_items_meta_via_graphql",
+        side_effect=RuntimeError("API down"),
+    ):
+        res_fallback = runner.scan_my_active_items()
+
+    assert len(res_fallback) == 2
+    fallback_by_id = {}
+    for row in res_fallback:
+        fallback_by_id[row["item_id"]] = row
+    assert fallback_by_id["5501"]["published_date"] == "06.04.2025"
+    assert fallback_by_id["5501"]["likes_count"] == 2
+    assert "5502" not in fallback_by_id
+
+
+def test_logger_strips_emojis_cleanly():
+    from src.utils.logger import strip_emojis
+
+    raw = "✅ Товар выставлен! ⚠️ Пропущено (дубль) ♻️ 🔄 ❌ ⏭️ — 500 грн"
+    cleaned = strip_emojis(raw)
+    assert "✅" not in cleaned
+    assert "⚠️" not in cleaned
+    assert "♻️" not in cleaned
+    assert "🔄" not in cleaned
+    assert "❌" not in cleaned
+    assert "⏭️" not in cleaned
+    assert cleaned == "Товар выставлен! Пропущено (дубль) — 500 грн"
 
