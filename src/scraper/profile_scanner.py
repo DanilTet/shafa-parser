@@ -344,6 +344,7 @@ class ProfileScanner:
             const apolloDates = new Map();
             const apolloImages = new Map();
             const apolloLikes = new Map();
+            const apolloStatuses = new Map();
             try {
                 const state = window.__APOLLO_STATE__;
                 if (state && typeof state === 'object') {
@@ -408,6 +409,18 @@ class ProfileScanner:
                         const rawImg = obj.mainPhotoUrl || obj.photoUrl || obj.thumbnailUrl || obj.imageUrl || (obj.mainPhoto && obj.mainPhoto.url) || '';
                         if (rawImg && typeof rawImg === 'string' && rawImg.startsWith('http') && !apolloImages.has(pid)) {
                             apolloImages.set(pid, rawImg);
+                        }
+
+                        const rawStatus = (
+                            obj.status ||
+                            obj.state ||
+                            obj.moderationStatus ||
+                            obj.moderation_status ||
+                            (obj.isRejected ? 'rejected' : '') ||
+                            ''
+                        );
+                        if (rawStatus && !apolloStatuses.has(pid)) {
+                            apolloStatuses.set(pid, String(rawStatus));
                         }
                     }
                 }
@@ -506,6 +519,24 @@ class ProfileScanner:
                 return null;
             }
 
+            function extractStatus(card, itemId) {
+                if (apolloStatuses.has(itemId)) {
+                    return apolloStatuses.get(itemId);
+                }
+                try {
+                    const cardText = String(card.innerText || '').toLowerCase();
+                    if (cardText.includes('відхилено') || cardText.includes('отклонено')) {
+                        return 'rejected';
+                    }
+                } catch(e) {}
+                return '';
+            }
+
+            function isRejectedStatus(statusVal) {
+                const low = String(statusVal || '').toLowerCase();
+                return low.includes('reject') || low.includes('відхил') || low.includes('отклон');
+            }
+
             for (const a of links) {
                 const href = a.href;
                 if (!href || href.includes('/dynamic-') || href.includes('/page/') || href.includes('/help') || href.includes('/member/')) continue;
@@ -516,6 +547,10 @@ class ProfileScanner:
                     if (!seen.has(id)) {
                         seen.add(id);
                         const card = findCardContainer(a, id);
+                        const cardStatus = extractStatus(card, id);
+                        if (isRejectedStatus(cardStatus)) {
+                            continue;
+                        }
 
                         let title = '';
                         try {
@@ -542,7 +577,8 @@ class ProfileScanner:
                             price: extractPrice(card),
                             image_url: extractImageUrl(card, id),
                             published_at: extractDate(id),
-                            likes_count: extractLikes(card, id)
+                            likes_count: extractLikes(card, id),
+                            status: cardStatus
                         });
                     }
                 }
@@ -601,6 +637,16 @@ class ProfileScanner:
                     consecutive_no_new += 1
                     if consecutive_no_new >= CABINET_MAX_NO_NEW_SCROLLS:
                         break
+
+            filtered_target_items = []
+            for entry in target_items:
+                if not isinstance(entry, dict):
+                    continue
+                raw_status = str(entry.get("status", "") or "").strip().lower()
+                if "reject" in raw_status or "відхил" in raw_status or "отклон" in raw_status:
+                    continue
+                filtered_target_items.append(entry)
+            target_items = filtered_target_items
 
             logger.info(f"Личный кабинет: обнаружено {len(target_items)} активных объявлений для сверки.")
         except Exception as e:

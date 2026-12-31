@@ -7,7 +7,7 @@ import src.sync.profile_store as profile_store_module
 from src.browser.manager import BrowserManager
 from src.config import TG_DEBOUNCE_SECONDS
 from src.models import Product
-from src.publisher.poster import deactivate_my_item
+from src.publisher.poster import check_published_item_status, deactivate_my_item
 from src.scraper.parser import DonorItemUnavailableError
 from src.sync.category_utils import format_category_label, parse_category_from_url
 from src.sync.pipeline_runner import (
@@ -1874,4 +1874,261 @@ def test_fetch_my_item_live_stats_parses_uk_and_ru_html():
         "published_at": "2025-09-03",
         "likes_count": 5,
     }
+
+
+# =============================================================================
+# Защита от дублей и статуса «Відхилено»
+# =============================================================================
+
+
+def test_duplicate_guard_skips_already_published_and_respects_allow_duplicates(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+
+    store = ProfileStore()
+    store.upsert_published_item(
+        username_or_url="donor_shop",
+        donor_item_id="111222333",
+        donor_url="https://shafa.ua/uk/women/111222333-kurtka",
+        my_item_url="https://shafa.ua/uk/item/999888777-kurtka",
+        my_item_id="999888777",
+        title="Куртка",
+        price="500",
+    )
+
+    state_file = tmp_path / "state.json"
+    parser = MagicMock()
+    parser.parse_item.return_value = Product(
+        title="Куртка",
+        price="500",
+        description="Опис",
+        condition="Ідеальний",
+        brand="Zara",
+        downloaded_images=[],
+    )
+    poster = MagicMock()
+    poster.publish.return_value = "https://shafa.ua/uk/item/555444333-kurtka"
+    browser = MagicMock()
+    browser.driver = None
+    browser.check_is_authorized.return_value = True
+
+    runner = PipelineRunner(
+        browser=browser,
+        parser=parser,
+        poster=poster,
+        profile_store=store,
+        prepare_images_fn=lambda imgs, folder: [],
+        state_path=str(state_file),
+    )
+    runner._ensure_initial_authorization = MagicMock(return_value=True)
+
+    # По умолчанию allow_duplicates=False: дубль пропускается без вызова parser/poster
+    with patch("src.sync.pipeline_runner.POST_PUBLISH_STATUS_CHECK_DELAY", 0.0):
+        summary_skip = runner.run_manual_urls(
+            urls=["https://shafa.ua/uk/women/111222333-kurtka"],
+            auto_publish=True,
+        )
+    assert summary_skip["skipped"] == 1
+    assert summary_skip["success"] == 0
+    assert poster.publish.call_count == 0
+
+    # При allow_duplicates=True (ручной форс) публикация выполняется
+    state_file_force = tmp_path / "state_force.json"
+    runner.state_path = str(state_file_force)
+    with patch("src.sync.pipeline_runner.POST_PUBLISH_STATUS_CHECK_DELAY", 0.0):
+        with patch("src.sync.pipeline_runner.check_published_item_status", return_value="active"):
+            summary_force = runner.run_manual_urls(
+                urls=["https://shafa.ua/uk/women/111222333-kurtka"],
+                auto_publish=True,
+                allow_duplicates=True,
+            )
+    assert summary_force["success"] == 1
+    assert poster.publish.call_count == 1
+
+
+def test_run_my_relist_aborts_publish_when_deactivate_fails(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+
+    store = ProfileStore()
+    parser = MagicMock()
+    parser.parse_item.return_value = Product(
+        title="Блуза",
+        price="300",
+        description="Опис",
+        condition="Ідеальний",
+        brand="Zara",
+        downloaded_images=[],
+    )
+    poster = MagicMock()
+    poster.deactivate_my_item.return_value = False
+    poster.publish.return_value = "https://shafa.ua/uk/item/777888999-bluza"
+    browser = MagicMock()
+    browser.driver = None
+
+    runner = PipelineRunner(
+        browser=browser,
+        parser=parser,
+        poster=poster,
+        profile_store=store,
+        prepare_images_fn=lambda imgs, folder: [],
+        state_path=str(tmp_path / "state.json"),
+    )
+    runner._ensure_initial_authorization = MagicMock(return_value=True)
+
+    summary = runner.run_my_relist(
+        my_items=[
+            {
+                "item_id": "222333444",
+                "url": "https://shafa.ua/uk/item/222333444-bluza",
+                "title": "Блуза",
+                "price": "300",
+                "category_key": "women/rubashki-i-bluzy",
+            }
+        ],
+        limit=1,
+    )
+    assert summary["relisted"] == 0
+    assert summary["failed"] == 1
+    assert poster.publish.call_count == 0
+
+
+def test_check_published_item_status_detects_rejected_moderation_active():
+    with patch(
+        "src.publisher.poster.requests.get",
+        return_value=SimpleNamespace(status_code=200, text="<div>Статус: Відхилено модератором</div>"),
+    ):
+        assert check_published_item_status("https://shafa.ua/uk/item/123-test") == "rejected"
+
+    with patch(
+        "src.publisher.poster.requests.get",
+        return_value=SimpleNamespace(status_code=200, text="<div>Товар на модерації</div>"),
+    ):
+        assert check_published_item_status("https://shafa.ua/uk/item/123-test") == "moderation"
+
+    with patch(
+        "src.publisher.poster.requests.get",
+        return_value=SimpleNamespace(status_code=200, text="<div>Купити зараз</div>"),
+    ):
+        assert check_published_item_status("https://shafa.ua/uk/item/123-test") == "active"
+
+
+def test_post_publish_rejected_status_not_marked_published_and_reported(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+
+    store = ProfileStore()
+    state_file = tmp_path / "state.json"
+
+    parser = MagicMock()
+    parser.parse_item.return_value = Product(
+        title="Кофта",
+        price="400",
+        description="Опис",
+        condition="Ідеальний",
+        brand="Zara",
+        downloaded_images=[],
+    )
+    poster = MagicMock()
+    poster.publish.return_value = "https://shafa.ua/uk/item/888999000-kofta"
+    browser = MagicMock()
+    browser.driver = None
+
+    runner = PipelineRunner(
+        browser=browser,
+        parser=parser,
+        poster=poster,
+        profile_store=store,
+        prepare_images_fn=lambda imgs, folder: [],
+        state_path=str(state_file),
+    )
+    runner._ensure_initial_authorization = MagicMock(return_value=True)
+
+    with patch("src.sync.pipeline_runner.POST_PUBLISH_STATUS_CHECK_DELAY", 0.0):
+        with patch("src.sync.pipeline_runner.check_published_item_status", return_value="rejected"):
+            summary = runner.run_manual_urls(
+                urls=["https://shafa.ua/uk/women/444555666-kofta"],
+                auto_publish=True,
+            )
+
+    assert summary["success"] == 0
+    assert summary["published_items"] == []
+    assert summary["rejected"] == 1
+    assert len(summary["rejected_items"]) == 1
+    assert summary["rejected_items"][0]["my_item_url"] == "https://shafa.ua/uk/item/888999000-kofta"
+
+    saved_state = load_state(str(state_file))
+    assert saved_state is not None
+    completed_map = saved_state.get("completed_urls")
+    if isinstance(completed_map, dict) and "https://shafa.ua/uk/women/444555666-kofta" in completed_map:
+        assert completed_map["https://shafa.ua/uk/women/444555666-kofta"].get("status") == "rejected"
+
+
+def test_deactivate_my_item_treats_rejected_as_inactive_and_scanner_filters_rejected(tmp_path, monkeypatch):
+    # 1. deactivate_my_item возвращает True без ошибки, если на странице карточки «Відхилено»
+    driver = MagicMock()
+    driver.window_handles = ["main"]
+    driver.current_window_handle = "main"
+    driver.current_url = "https://shafa.ua/uk/item/333222111-palto"
+    driver.title = "Пальто - Shafa"
+    body_el = SimpleNamespace(text="Оголошення Відхилено модерацією")
+
+    def fake_find_elements(by, val):
+        if val == "body":
+            return [body_el]
+        return []
+
+    driver.find_elements.side_effect = fake_find_elements
+
+    with patch("src.publisher.poster.time.sleep"):
+        deact_ok = deactivate_my_item(
+            driver,
+            my_item_id="333222111",
+            my_item_url="https://shafa.ua/uk/item/333222111-palto",
+        )
+    assert deact_ok is True
+
+    # 2. scan_my_active_items отфильтровывает карточки со статусом rejected / Відхилено
+    scanner = MagicMock()
+    scanner.scan_target_account_listings.return_value = [
+        {
+            "item_id": "1001",
+            "url": "https://shafa.ua/uk/women/1001-active-item",
+            "title": "Активный товар",
+            "price": "200",
+            "status": "active",
+        },
+        {
+            "item_id": "1002",
+            "url": "https://shafa.ua/uk/women/1002-rejected-item",
+            "title": "Отклонённый товар",
+            "price": "250",
+            "status": "Відхилено",
+        },
+        {
+            "item_id": "1003",
+            "url": "https://shafa.ua/uk/women/1003-rejected-api",
+            "title": "Отклонённый API",
+            "price": "300",
+            "status": "rejected",
+        },
+    ]
+    browser = MagicMock()
+    browser.driver = MagicMock()
+    runner = PipelineRunner(
+        browser=browser,
+        parser=MagicMock(),
+        poster=MagicMock(),
+        profile_store=ProfileStore(),
+        profile_scanner=scanner,
+        state_path=str(tmp_path / "state.json"),
+    )
+    runner._ensure_initial_authorization = MagicMock(return_value=True)
+
+    active_items = runner.scan_my_active_items()
+    assert len(active_items) == 1
+    assert active_items[0]["item_id"] == "1001"
 

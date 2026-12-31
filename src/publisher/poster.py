@@ -1,5 +1,6 @@
 import time
 import re
+import requests
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
@@ -14,6 +15,7 @@ from src.config import (
     CONFIRM_PRODUCT_PAGE_TIMEOUT,
     CONFIRM_TRANSITION_TIMEOUT,
     ENABLE_KEYWORDS,
+    HTTP_HEADERS,
     PAUSE_BETWEEN_PHOTOS,
     PHOTO_UPLOAD_TIMEOUT,
     SELECTOR_BRAND_INPUT_XPATH,
@@ -85,8 +87,65 @@ _ALREADY_INACTIVE_MARKERS = (
     "товар продан",
     "деактивовано",
     "деактивировано",
+    "відхилено",
+    "отклонено",
+    "товар відхилено",
+    "товар отклонен",
+    "оголошення відхилено",
+    "объявление отклонено",
     "404",
 )
+
+_REJECTED_STATUS_MARKERS = (
+    "відхилено",
+    "отклонено",
+)
+
+_MODERATION_STATUS_MARKERS = (
+    "на модерації",
+    "на проверке",
+)
+
+
+def check_published_item_status(url: str, cookies=None, timeout: float = 8.0) -> str:
+    """
+    Проверяет статус только что опубликованной карточки Shafa по её HTML.
+    Возвращает:
+    - "rejected", если на странице найдено Відхилено / Отклонено;
+    - "moderation", если найдено На модерації / На проверке;
+    - "active" во всех остальных случаях (или при сетевой ошибке).
+    """
+    if not url:
+        return "active"
+    target_url = str(url).strip()
+    if not target_url:
+        return "active"
+
+    try:
+        resp = requests.get(
+            target_url,
+            headers=HTTP_HEADERS,
+            cookies=cookies,
+            timeout=timeout,
+            allow_redirects=True,
+        )
+        raw_html = getattr(resp, "text", "")
+        if not isinstance(raw_html, str) or not raw_html:
+            return "active"
+        html_low = raw_html.lower()
+    except Exception as err:
+        logger.debug(f"check_published_item_status: ошибка проверки {target_url}: {err}")
+        return "active"
+
+    for marker in _REJECTED_STATUS_MARKERS:
+        if marker in html_low:
+            return "rejected"
+
+    for marker in _MODERATION_STATUS_MARKERS:
+        if marker in html_low:
+            return "moderation"
+
+    return "active"
 
 _ACTIVATE_BUTTON_XPATH = (
     "//button[contains(., 'Активувати') or contains(., 'Активировать') "
@@ -1887,6 +1946,17 @@ class ShafaPoster:
                 self._sync_api_cookies_if_needed(force=False)
                 if api_poster.deactivate_by_url(target_url):
                     logger.info(f"✅ [API] Своё объявление ({my_item_id or target_url}) снято через GraphQL API.")
+                    return True
+                api_cookies = None
+                api_client = getattr(api_poster, "client", None)
+                api_session = getattr(api_client, "session", None)
+                if api_session is not None:
+                    api_cookies = getattr(api_session, "cookies", None)
+                if check_published_item_status(target_url, cookies=api_cookies) == "rejected":
+                    logger.info(
+                        f"ℹ️ [API] Объявление ({my_item_id or target_url}) имеет статус Відхилено — "
+                        "считаем уже неактивным."
+                    )
                     return True
             except Exception as err:
                 logger.warning(

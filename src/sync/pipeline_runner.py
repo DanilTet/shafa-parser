@@ -30,7 +30,7 @@ from src.config import (
     SELECTOR_AUTH_FORM_OR_PROFILE_XPATH,
     SELECTOR_AUTH_LOGIN_BUTTON_XPATH,
 )
-from src.publisher.poster import deactivate_my_item
+from src.publisher.poster import check_published_item_status, deactivate_my_item
 from src.scraper.parser import DonorItemUnavailableError
 from src.scraper.profile_scanner import ProfileScanner
 from src.sync.category_utils import (
@@ -47,6 +47,7 @@ from src.utils.logger import logger
 from src.utils.state_manager import prepare_manual_state, update_item_status
 
 _INITIAL_RUNNER_HASH_ON_PUBLISH_FLAG = HASH_IMAGES_ON_PUBLISH
+POST_PUBLISH_STATUS_CHECK_DELAY = 1.5
 
 CAPTCHA_TITLE_MARKERS = (
     "just a moment",
@@ -750,6 +751,40 @@ class PipelineRunner:
 
         return True
 
+    def _get_request_cookies(self):
+        """Извлекает cookies из API-сессии постера или активного браузера для HTTP-проверок."""
+        poster = getattr(self, "poster", None)
+        if poster is not None:
+            api_poster = getattr(poster, "_api_poster", None)
+            if api_poster is not None:
+                api_client = getattr(api_poster, "client", None)
+                api_session = getattr(api_client, "session", None)
+                if api_session is not None:
+                    session_cookies = getattr(api_session, "cookies", None)
+                    if session_cookies is not None:
+                        return session_cookies
+
+        driver = getattr(self.browser, "driver", None)
+        if driver is not None:
+            get_cookies_fn = getattr(driver, "get_cookies", None)
+            if callable(get_cookies_fn):
+                try:
+                    raw_cookies = get_cookies_fn()
+                    if isinstance(raw_cookies, list) and len(raw_cookies) > 0:
+                        cookies_dict = {}
+                        for ck in raw_cookies:
+                            if not isinstance(ck, dict):
+                                continue
+                            ck_name = ck.get("name")
+                            ck_val = ck.get("value")
+                            if ck_name is not None and ck_val is not None:
+                                cookies_dict[str(ck_name)] = str(ck_val)
+                        if cookies_dict:
+                            return cookies_dict
+                except Exception:
+                    pass
+        return None
+
     def _run_queue(
         self,
         queue_items: list[dict],
@@ -772,6 +807,8 @@ class PipelineRunner:
         on_item_skipped_fn=None,
         pre_item_check_fn=None,
         on_item_published_fn=None,
+        allow_duplicates: bool = False,
+        on_item_rejected_fn=None,
     ) -> dict:
         processed = initial_processed
         success = initial_success
@@ -783,6 +820,7 @@ class PipelineRunner:
         stopped = False
         published_items = []
         failed_items = []
+        rejected_items = []
 
         if not queue_items:
             return {
@@ -791,11 +829,13 @@ class PipelineRunner:
                 "success": success,
                 "failed": failed,
                 "skipped": skipped,
+                "rejected": 0,
                 "avg_time": 0.0,
                 "stopped": False,
                 "authorized": True,
                 "published_items": published_items,
                 "failed_items": failed_items,
+                "rejected_items": rejected_items,
             }
 
         if not self._ensure_initial_authorization(
@@ -810,11 +850,13 @@ class PipelineRunner:
                 "success": success,
                 "failed": failed,
                 "skipped": skipped,
+                "rejected": 0,
                 "avg_time": 0.0,
                 "stopped": True,
                 "authorized": False,
                 "published_items": published_items,
                 "failed_items": failed_items,
+                "rejected_items": rejected_items,
             }
 
         queue_len = len(queue_items)
@@ -836,6 +878,41 @@ class PipelineRunner:
                 logger.info("Конвейер мягко остановлен пользователем.")
                 stopped = True
                 break
+
+            if not allow_duplicates and self.profile_store is not None:
+                find_dup_fn = getattr(self.profile_store, "find_published_duplicate", None)
+                if callable(find_dup_fn):
+                    check_donor_id = item.get("item_id")
+                    if not check_donor_id:
+                        check_donor_id = extract_shafa_item_id(item.get("url", ""))
+                    if check_donor_id:
+                        dup_info = find_dup_fn(check_donor_id, state_path=self.state_path)
+                        if dup_info is not None:
+                            dup_my_url = str(dup_info.get("my_item_url", "") or "").strip()
+                            if not dup_my_url:
+                                dup_my_url = str(dup_info.get("my_item_id", "") or "").strip()
+                            logger.info(f"⏭️ Пропущено (дубль, уже опубликован: {dup_my_url})")
+                            skipped += 1
+                            processed += 1
+                            if on_item_skipped_fn is not None:
+                                on_item_skipped_fn(
+                                    item=item,
+                                    reason=f"Дубль, уже опубликован: {dup_my_url}",
+                                    donor_sold=False,
+                                )
+                            if measured_items > 0:
+                                avg_time = round(total_time / measured_items, 2)
+                            else:
+                                avg_time = 0.0
+                            if on_progress_fn is not None:
+                                on_progress_fn(
+                                    processed=processed,
+                                    total=total_items_count,
+                                    success=success,
+                                    failed=failed,
+                                    avg_time=avg_time,
+                                )
+                            continue
 
             if pre_item_check_fn is not None:
                 skip_reason = pre_item_check_fn(item)
@@ -935,13 +1012,6 @@ class PipelineRunner:
                             raise _SessionIssuePauseSignal("auth")
                         raise RuntimeError("Публикация не подтверждена: Shafa не вернула URL нового товара")
 
-                    time_spent = round(time.perf_counter() - start_time, 2)
-                    total_time += time_spent
-                    measured_items += 1
-                    success += 1
-                    processed += 1
-                    batch_filled_count += 1
-
                     my_item_id = extract_shafa_item_id(new_url)
                     resolved_donor_id = item_id
                     if not resolved_donor_id:
@@ -956,6 +1026,46 @@ class PipelineRunner:
                     raw_prod_price = getattr(product_data, "price", None)
                     if raw_prod_price is not None and str(raw_prod_price).strip():
                         resolved_price = str(raw_prod_price).strip()
+
+                    if auto_publish and new_url:
+                        if POST_PUBLISH_STATUS_CHECK_DELAY > 0:
+                            time.sleep(POST_PUBLISH_STATUS_CHECK_DELAY)
+                        published_status = check_published_item_status(
+                            new_url,
+                            cookies=self._get_request_cookies(),
+                        )
+                        if published_status == "rejected":
+                            time_spent = round(time.perf_counter() - start_time, 2)
+                            total_time += time_spent
+                            measured_items += 1
+                            processed += 1
+                            logger.warning(f"⚠️ Товар отклонён Шафой (Відхилено): {new_url}")
+                            rejected_record = {
+                                "donor_url": url,
+                                "donor_item_id": resolved_donor_id,
+                                "title": resolved_title,
+                                "price": resolved_price,
+                                "my_item_url": new_url,
+                                "my_item_id": my_item_id,
+                                "status": "rejected",
+                                "time_spent": time_spent,
+                            }
+                            rejected_items.append(rejected_record)
+                            if on_item_rejected_fn is not None:
+                                on_item_rejected_fn(
+                                    item=item,
+                                    new_url=new_url,
+                                    my_item_id=my_item_id,
+                                    time_spent=time_spent,
+                                )
+                            break
+
+                    time_spent = round(time.perf_counter() - start_time, 2)
+                    total_time += time_spent
+                    measured_items += 1
+                    success += 1
+                    processed += 1
+                    batch_filled_count += 1
 
                     published_record = {
                         "donor_url": url,
@@ -1147,11 +1257,13 @@ class PipelineRunner:
             "success": success,
             "failed": failed,
             "skipped": skipped,
+            "rejected": len(rejected_items),
             "avg_time": final_avg_time,
             "stopped": stopped,
             "authorized": True,
             "published_items": published_items,
             "failed_items": failed_items,
+            "rejected_items": rejected_items,
         }
 
     def run_manual_urls(
@@ -1168,6 +1280,7 @@ class PipelineRunner:
         on_item_start_fn=None,
         on_progress_fn=None,
         on_item_published_fn=None,
+        allow_duplicates: bool = False,
     ) -> dict:
         """
         Запускает единый конвейер для списка ручных ссылок (Вкладка 1)
@@ -1233,6 +1346,16 @@ class PipelineRunner:
                 state_path=self.state_path,
             )
 
+        def handle_rejected(item: dict, new_url: str, my_item_id: str, time_spent: float):
+            update_item_status(
+                item["url"],
+                "rejected",
+                time_spent=time_spent,
+                error="Відхилено Шафой",
+                my_item_url=new_url,
+                state_path=self.state_path,
+            )
+
         summary = self._run_queue(
             queue_items=queue_items,
             auto_publish=auto_publish,
@@ -1252,6 +1375,8 @@ class PipelineRunner:
             on_item_failed_fn=handle_failed,
             on_progress_fn=on_progress_fn,
             on_item_published_fn=on_item_published_fn,
+            allow_duplicates=allow_duplicates,
+            on_item_rejected_fn=handle_rejected,
         )
         summary["skipped"] = skipped_count + summary.get("skipped", 0)
 
@@ -1278,6 +1403,7 @@ class PipelineRunner:
         category_key: str = None,
         selected_item_ids: list[str] = None,
         skip_scan: bool = False,
+        allow_duplicates: bool = False,
     ) -> dict:
         """
         Запускает единый конвейер для миграции очереди товаров профиля донора (Вкладка 2).
@@ -1416,6 +1542,17 @@ class PipelineRunner:
                 donor_state=target_donor_state,
             )
 
+        def handle_rejected(item: dict, new_url: str, my_item_id: str, time_spent: float):
+            donor_item_id = item["item_id"]
+            self.profile_store.mark_item_status(
+                username,
+                donor_item_id,
+                "rejected",
+                error="Відхилено Шафой",
+                my_item_url=new_url,
+                my_item_id=my_item_id,
+            )
+
         summary = self._run_queue(
             queue_items=filtered_pending_items,
             auto_publish=auto_publish,
@@ -1436,6 +1573,8 @@ class PipelineRunner:
             on_progress_fn=on_progress_fn,
             on_item_skipped_fn=handle_skipped,
             on_item_published_fn=on_item_published_fn,
+            allow_duplicates=allow_duplicates,
+            on_item_rejected_fn=handle_rejected,
         )
         summary["skipped"] = pre_skipped_count + summary.get("skipped", 0)
 
@@ -1839,6 +1978,22 @@ class PipelineRunner:
         for orig_idx, raw in enumerate(raw_listings):
             if not isinstance(raw, dict):
                 continue
+
+            if raw.get("is_rejected") is True:
+                continue
+            raw_status_parts = []
+            for status_key in ("status", "state", "moderation_status", "badge"):
+                raw_st_val = raw.get(status_key)
+                if raw_st_val is not None:
+                    raw_status_parts.append(str(raw_st_val).strip().lower())
+            is_rejected_entry = False
+            for st_text in raw_status_parts:
+                if "reject" in st_text or "відхил" in st_text or "отклон" in st_text:
+                    is_rejected_entry = True
+                    break
+            if is_rejected_entry:
+                continue
+
             url_str = str(raw.get("url", "") or "").strip()
             if url_str.startswith("/"):
                 url_str = "https://shafa.ua" + url_str
@@ -1956,6 +2111,7 @@ class PipelineRunner:
         """
         relisted_items = []
         failed_items = []
+        rejected_items = []
         updated_profiles_all = []
         updated_profiles_seen = set()
 
@@ -1975,11 +2131,13 @@ class PipelineRunner:
                         "processed": 0,
                         "relisted": 0,
                         "failed": 0,
+                        "rejected": 0,
                         "avg_time": 0.0,
                         "stopped": True,
                         "authorized": False,
                         "relisted_items": relisted_items,
                         "failed_items": failed_items,
+                        "rejected_items": rejected_items,
                         "updated_profiles": updated_profiles_all,
                     }
                 raise
@@ -2006,11 +2164,13 @@ class PipelineRunner:
                 "processed": 0,
                 "relisted": 0,
                 "failed": 0,
+                "rejected": 0,
                 "avg_time": 0.0,
                 "stopped": False,
                 "authorized": True,
                 "relisted_items": relisted_items,
                 "failed_items": failed_items,
+                "rejected_items": rejected_items,
                 "updated_profiles": updated_profiles_all,
             }
 
@@ -2026,11 +2186,13 @@ class PipelineRunner:
                 "processed": 0,
                 "relisted": 0,
                 "failed": 0,
+                "rejected": 0,
                 "avg_time": 0.0,
                 "stopped": True,
                 "authorized": False,
                 "relisted_items": relisted_items,
                 "failed_items": failed_items,
+                "rejected_items": rejected_items,
                 "updated_profiles": updated_profiles_all,
             }
 
@@ -2091,13 +2253,27 @@ class PipelineRunner:
                         self.cropped_folder,
                     )
 
-                    # 2. Снимаем/удаляем старую карточку
-                    deactivated_ok = self._deactivate_old_my_item(old_my_item_id, old_my_item_url)
-                    if not deactivated_ok:
-                        raise RuntimeError(
+                    # 2. Строго снимаем/удаляем старую карточку; без успешного снятия новую не публикуем
+                    deactivated_ok = False
+                    if old_my_item_id or old_my_item_url:
+                        deactivated_ok = self._deactivate_old_my_item(old_my_item_id, old_my_item_url)
+                    if deactivated_ok is not True:
+                        deact_err = (
                             f"Не удалось снять старую карточку #{old_my_item_id or old_my_item_url} "
-                            "перед перевыставлением"
+                            "перед перевыставлением — публикация новой копии отменена во избежание дубля"
                         )
+                        logger.error(f"❌ {deact_err}")
+                        time_spent = round(time.perf_counter() - start_time, 2)
+                        processed += 1
+                        failed_items.append({
+                            "donor_url": old_my_item_url,
+                            "old_my_item_id": old_my_item_id,
+                            "old_my_item_url": old_my_item_url,
+                            "title": title,
+                            "error": deact_err,
+                            "time_spent": time_spent,
+                        })
+                        break
 
                     # 3. Публикуем товар заново
                     new_url = self.poster.publish(
@@ -2117,6 +2293,42 @@ class PipelineRunner:
                         raise RuntimeError("Публикация не подтверждена: Shafa не вернула URL нового товара")
 
                     new_my_item_id = extract_shafa_item_id(new_url)
+
+                    resolved_title = title
+                    raw_prod_title = getattr(product_data, "title", None)
+                    if isinstance(raw_prod_title, str) and raw_prod_title.strip():
+                        resolved_title = raw_prod_title.strip()
+
+                    resolved_price = str(item.get("price", "") or "")
+                    raw_prod_price = getattr(product_data, "price", None)
+                    if raw_prod_price is not None and str(raw_prod_price).strip():
+                        resolved_price = str(raw_prod_price).strip()
+
+                    if POST_PUBLISH_STATUS_CHECK_DELAY > 0:
+                        time.sleep(POST_PUBLISH_STATUS_CHECK_DELAY)
+                    relist_status = check_published_item_status(
+                        new_url,
+                        cookies=self._get_request_cookies(),
+                    )
+                    if relist_status == "rejected":
+                        time_spent = round(time.perf_counter() - start_time, 2)
+                        total_time += time_spent
+                        measured_items += 1
+                        processed += 1
+                        logger.warning(f"⚠️ Товар отклонён Шафой (Відхилено): {new_url}")
+                        rejected_items.append({
+                            "title": resolved_title,
+                            "price": resolved_price,
+                            "old_my_item_id": old_my_item_id,
+                            "old_my_item_url": old_my_item_url,
+                            "my_item_id": new_my_item_id,
+                            "my_item_url": new_url,
+                            "donor_url": old_my_item_url,
+                            "status": "rejected",
+                            "time_spent": time_spent,
+                        })
+                        break
+
                     now_iso = datetime.now().isoformat(timespec="seconds")
 
                     computed_my_hashes = None
@@ -2142,16 +2354,6 @@ class PipelineRunner:
                         if prof_name not in updated_profiles_seen:
                             updated_profiles_seen.add(prof_name)
                             updated_profiles_all.append(prof_name)
-
-                    resolved_title = title
-                    raw_prod_title = getattr(product_data, "title", None)
-                    if isinstance(raw_prod_title, str) and raw_prod_title.strip():
-                        resolved_title = raw_prod_title.strip()
-
-                    resolved_price = str(item.get("price", "") or "")
-                    raw_prod_price = getattr(product_data, "price", None)
-                    if raw_prod_price is not None and str(raw_prod_price).strip():
-                        resolved_price = str(raw_prod_price).strip()
 
                     time_spent = round(time.perf_counter() - start_time, 2)
                     total_time += time_spent
@@ -2262,10 +2464,12 @@ class PipelineRunner:
             "processed": processed,
             "relisted": len(relisted_items),
             "failed": len(failed_items),
+            "rejected": len(rejected_items),
             "avg_time": final_avg_time,
             "stopped": stopped,
             "authorized": True,
             "relisted_items": relisted_items,
             "failed_items": failed_items,
+            "rejected_items": rejected_items,
             "updated_profiles": updated_profiles_all,
         }

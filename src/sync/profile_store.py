@@ -98,6 +98,116 @@ class ProfileStore:
 
         return None
 
+    def find_published_duplicate(
+        self,
+        donor_item_id: str,
+        state_path: str = None,
+    ) -> dict | None:
+        """
+        Проверяет, числится ли указанный donor_item_id уже как активный published
+        (с непустым my_item_id) в любом data/sync_profiles/*.json или в data/state.json.
+        Возвращает словарь с данными существующей публикации или None.
+        """
+        if donor_item_id is None:
+            return None
+        target_id = str(donor_item_id).strip()
+        if not target_id:
+            return None
+
+        saved_profiles = self.get_saved_profiles()
+        for prof_name in saved_profiles:
+            prof_items = self.load_profile(prof_name)
+            entry = prof_items.get(target_id)
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("status") != "published":
+                continue
+            donor_state = entry.get("donor_state")
+            if donor_state is not None and str(donor_state).strip().lower() == "sold_or_deleted":
+                continue
+            raw_my_id = entry.get("my_item_id")
+            if raw_my_id is None:
+                continue
+            my_id_str = str(raw_my_id).strip()
+            if not my_id_str:
+                continue
+            raw_my_url = entry.get("my_item_url")
+            if raw_my_url is not None and str(raw_my_url).strip() != "":
+                my_url_str = str(raw_my_url).strip()
+            else:
+                my_url_str = f"https://shafa.ua/uk/p/{my_id_str}"
+            return {
+                "source": prof_name,
+                "donor_item_id": target_id,
+                "my_item_id": my_id_str,
+                "my_item_url": my_url_str,
+            }
+
+        resolved_state_path = state_path
+        if not resolved_state_path:
+            resolved_state_path = os.path.join(app_config.DATA_DIR, "state.json")
+
+        if resolved_state_path and os.path.isfile(resolved_state_path):
+            try:
+                with open(resolved_state_path, "r", encoding="utf-8") as state_file:
+                    state_data = json.load(state_file)
+            except Exception:
+                state_data = None
+
+            if isinstance(state_data, dict):
+                state_containers = []
+                for container_key in ("completed_urls", "items"):
+                    container_val = state_data.get(container_key)
+                    if isinstance(container_val, dict):
+                        state_containers.append(container_val)
+
+                for state_items in state_containers:
+                    for item_url, item_info in state_items.items():
+                        if not isinstance(item_info, dict):
+                            continue
+                        item_status = str(item_info.get("status", "") or "").strip().lower()
+                        if item_status not in ("success", "published"):
+                            continue
+
+                        url_str = str(item_url or "").strip()
+                        matched_id = ""
+                        slug_match = re.search(r"/(\d+)-[a-zA-Z0-9_-]+", url_str)
+                        if slug_match:
+                            matched_id = slug_match.group(1)
+                        else:
+                            short_match = re.search(r"/p/(\d+)", url_str)
+                            if short_match:
+                                matched_id = short_match.group(1)
+
+                        if matched_id != target_id:
+                            continue
+
+                        state_my_url = str(item_info.get("my_item_url", "") or "").strip()
+                        state_my_id = str(item_info.get("my_item_id", "") or "").strip()
+                        if not state_my_id and state_my_url:
+                            my_slug_m = re.search(r"/(\d+)-[a-zA-Z0-9_-]+", state_my_url)
+                            if my_slug_m:
+                                state_my_id = my_slug_m.group(1)
+                            else:
+                                my_short_m = re.search(r"/p/(\d+)", state_my_url)
+                                if my_short_m:
+                                    state_my_id = my_short_m.group(1)
+
+                        if not state_my_id:
+                            continue
+
+                        if not state_my_url:
+                            state_my_url = f"https://shafa.ua/uk/p/{state_my_id}"
+
+                        return {
+                            "source": "state.json",
+                            "donor_item_id": target_id,
+                            "my_item_id": state_my_id,
+                            "my_item_url": state_my_url,
+                        }
+
+        return None
+
     def upsert_published_item(
         self,
         username_or_url: str,
