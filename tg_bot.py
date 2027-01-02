@@ -13,6 +13,7 @@ from aiogram.types import (
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     TelegramObject,
 )
 from dotenv import load_dotenv
@@ -23,10 +24,15 @@ from src.config import (
     CHROME_WORKER_LOCK_PATH,
     CROPPED_FOLDER,
     HTTP_PAGE_TIMEOUT,
+    MOM_CHROME_PROFILE_DIR,
+    MOM_COOKIES_FILE,
+    MOM_TG_USER_ID,
     SAVE_FOLDER,
     TG_BOT_INSTANCE_LOCK_PATH,
     TG_DEBOUNCE_SECONDS,
     TG_QUEUE_PATH,
+    parse_optional_tg_user_id,
+    resolve_config_path,
 )
 from src.dictionaries import UI_PLACEHOLDER_TITLES
 from src.publisher.poster import ShafaPoster
@@ -36,6 +42,7 @@ from src.sync.category_utils import format_category_label
 from src.sync.pipeline_runner import (
     PipelineRunner,
     filter_my_active_items,
+    run_isolated_relist_by_urls,
     summarize_my_active_categories,
 )
 from src.sync.profile_store import ProfileStore
@@ -70,6 +77,13 @@ BTN_AUDIT_SOLD = "Аудит проданных"
 BTN_SCAN_AND_TRANSFER = "Скан и перенос"
 BTN_RELIST_OLD = "♻️ Поднять старые"
 BTN_STATUS_QUEUE = "Статус / Очередь"
+
+ROLE_ADMIN = "admin"
+ROLE_MOM = "mom"
+MOM_START_GREETING = (
+    "Просто отправь ссылки на свои товары на Шафе — "
+    "я сниму старые и выставлю заново как свежие"
+)
 
 POWER_CHECK_INTERVAL_SECONDS = 30.0
 TELEGRAM_MAX_CHUNK_LEN = 3800
@@ -153,15 +167,33 @@ def format_audit_item_title(item: dict) -> str:
     return title_str
 
 
+def resolve_user_role(
+    user_id,
+    admin_ids: set[int],
+    mom_user_id: int | None = None,
+) -> str | None:
+    """Определяет роль пользователя: 'admin', 'mom' или None (доступ запрещён)."""
+    parsed_id = parse_optional_tg_user_id(user_id)
+    if parsed_id is None:
+        return None
+    if admin_ids and parsed_id in admin_ids:
+        return ROLE_ADMIN
+    if mom_user_id is not None and parsed_id == mom_user_id:
+        return ROLE_MOM
+    return None
+
+
 class AllowedUsersMiddleware(BaseMiddleware):
     """
     Middleware доступа: пропускает сообщения и нажатия кнопок только от пользователей
-    из белого списка TG_ALLOWED_IDS. Всех остальных молча игнорирует.
+    из белого списка TG_ALLOWED_IDS (роль 'admin') и опционального MOM_TG_USER_ID (роль 'mom').
+    Всех остальных молча игнорирует.
     """
 
-    def __init__(self, allowed_ids: set[int]):
+    def __init__(self, allowed_ids: set[int], mom_user_id: int | None = None):
         super().__init__()
         self.allowed_ids = set(allowed_ids)
+        self.mom_user_id = mom_user_id
 
     async def __call__(
         self,
@@ -177,8 +209,16 @@ class AllowedUsersMiddleware(BaseMiddleware):
         if user is not None:
             user_id = getattr(user, "id", None)
 
-        if not is_user_allowed(user_id, self.allowed_ids):
+        role = resolve_user_role(
+            user_id,
+            self.allowed_ids,
+            mom_user_id=self.mom_user_id,
+        )
+        if role is None:
             return None
+
+        if isinstance(data, dict):
+            data["user_role"] = role
 
         return await handler(event, data)
 
@@ -546,6 +586,52 @@ def build_relist_report(
     return "\n".join(lines)
 
 
+def build_isolated_relist_report(summary: dict) -> str:
+    """Формирует простой отчёт изолированного перевыставления (новые ссылки и «Відхилено»)."""
+    if not summary.get("authorized", False):
+        return (
+            "❌ Нет авторизации в аккаунте Shafa.ua.\n"
+            "Нужно заново войти через login_mom.py и отправить ссылки ещё раз."
+        )
+
+    relisted_items = summary.get("relisted_items") or []
+    rejected_items = summary.get("rejected_items") or []
+    failed_items = summary.get("failed_items") or []
+
+    lines = [
+        "♻️ Перевыставление завершено:",
+        f"• Выставлено заново: {len(relisted_items)} шт.",
+    ]
+    if rejected_items:
+        lines.append(f"• ⚠️ Ушло в «Відхилено»: {len(rejected_items)} шт.")
+    if failed_items:
+        lines.append(f"• ❌ Ошибок: {len(failed_items)} шт.")
+
+    if relisted_items:
+        lines.append("")
+        lines.append("✅ Новые ссылки:")
+        for rec in relisted_items:
+            lines.append(format_published_item_line(rec))
+
+    if rejected_items:
+        lines.append("")
+        lines.append("⚠️ Внимание! Ушло в «Відхилено» (проверьте вручную на Шафе):")
+        for rec in rejected_items:
+            lines.append(format_published_item_line(rec))
+
+    if failed_items:
+        lines.append("")
+        lines.append("❌ Не удалось перевыставить:")
+        for rec in failed_items:
+            lines.append(format_failed_item_line(rec))
+
+    if summary.get("stopped"):
+        lines.append("")
+        lines.append("⚠️ Перевыставление было остановлено (возможна капча или потеря сессии).")
+
+    return "\n".join(lines)
+
+
 def build_scan_profiles_inline_keyboard(profiles: list[str]) -> InlineKeyboardMarkup:
     """Строит Inline-клавиатуру выбора профиля донора с короткими индексными callback_data."""
     rows = []
@@ -856,6 +942,7 @@ class TgWorkerManager:
         self.runner_state_path = runner_state_path
 
         self._task_queue: asyncio.Queue = asyncio.Queue()
+        self._execution_lock: asyncio.Lock = asyncio.Lock()
         self._worker_task: asyncio.Task | None = None
         self._stopping = False
         self._current_task_title: str | None = None
@@ -974,6 +1061,21 @@ class TgWorkerManager:
             "my_items": my_items,
         })
 
+    async def enqueue_isolated_relist(
+        self,
+        chat_id: int,
+        urls: list[str],
+        chrome_profile_dir: str = MOM_CHROME_PROFILE_DIR,
+        cookies_file: str = MOM_COOKIES_FILE,
+    ):
+        await self._task_queue.put({
+            "kind": "isolated_relist",
+            "chat_id": chat_id,
+            "urls": list(urls),
+            "chrome_profile_dir": chrome_profile_dir,
+            "cookies_file": cookies_file,
+        })
+
     async def _send_report(self, chat_id: int | None, text: str):
         if chat_id is None or not text:
             return
@@ -1004,102 +1106,116 @@ class TgWorkerManager:
                 self._publish_job_queued = False
 
             try:
-                if kind == "publish_links":
-                    self._current_task_title = "Публикация ссылок из очереди"
-                    reports = await asyncio.to_thread(self._execute_publish_links_sync, chat_id)
-                    for target_chat_id, report_text in reports:
-                        await self._send_report(target_chat_id, report_text)
+                async with self._execution_lock:
+                    if kind == "publish_links":
+                        self._current_task_title = "Публикация ссылок из очереди"
+                        reports = await asyncio.to_thread(self._execute_publish_links_sync, chat_id)
+                        for target_chat_id, report_text in reports:
+                            await self._send_report(target_chat_id, report_text)
 
-                elif kind == "audit":
-                    prof = job.get("profile", "")
-                    if prof == "__all__":
-                        self._current_task_title = "Аудит проданных: все профили"
-                    else:
-                        self._current_task_title = f"Аудит проданных: {prof}"
-                    report_text = await asyncio.to_thread(self._execute_audit_sync, prof)
-                    await self._send_report(chat_id, report_text)
+                    elif kind == "audit":
+                        prof = job.get("profile", "")
+                        if prof == "__all__":
+                            self._current_task_title = "Аудит проданных: все профили"
+                        else:
+                            self._current_task_title = f"Аудит проданных: {prof}"
+                        report_text = await asyncio.to_thread(self._execute_audit_sync, prof)
+                        await self._send_report(chat_id, report_text)
 
-                elif kind == "scan_only":
-                    prof = job.get("profile", "")
-                    user_id = job.get("user_id")
-                    on_complete_cb = job.get("on_complete_cb")
-                    self._current_task_title = f"Сканирование витрины: {prof}"
-                    scan_result = await asyncio.to_thread(self._execute_scan_only_sync, prof)
-                    if not scan_result.get("ok"):
-                        err_msg = scan_result.get("error") or "❌ Ошибка сканирования профиля."
-                        await self._send_report(chat_id, err_msg)
-                    elif on_complete_cb is not None:
-                        await on_complete_cb(chat_id, user_id, prof, scan_result)
-                    else:
-                        await self._send_report(
-                            chat_id,
-                            f"✅ Сканирование «{prof}» завершено: всего {scan_result.get('total_count', 0)}, "
-                            f"новых {scan_result.get('new_count', 0)}, pending {scan_result.get('pending_count', 0)}.",
-                        )
+                    elif kind == "scan_only":
+                        prof = job.get("profile", "")
+                        user_id = job.get("user_id")
+                        on_complete_cb = job.get("on_complete_cb")
+                        self._current_task_title = f"Сканирование витрины: {prof}"
+                        scan_result = await asyncio.to_thread(self._execute_scan_only_sync, prof)
+                        if not scan_result.get("ok"):
+                            err_msg = scan_result.get("error") or "❌ Ошибка сканирования профиля."
+                            await self._send_report(chat_id, err_msg)
+                        elif on_complete_cb is not None:
+                            await on_complete_cb(chat_id, user_id, prof, scan_result)
+                        else:
+                            await self._send_report(
+                                chat_id,
+                                f"✅ Сканирование «{prof}» завершено: всего {scan_result.get('total_count', 0)}, "
+                                f"новых {scan_result.get('new_count', 0)}, pending {scan_result.get('pending_count', 0)}.",
+                            )
 
-                elif kind == "scan_and_transfer":
-                    prof = job.get("profile", "")
-                    limit = job.get("limit")
-                    category_key = job.get("category_key")
-                    selected_item_ids = job.get("selected_item_ids")
-                    skip_scan = bool(job.get("skip_scan", False))
-                    if selected_item_ids is not None:
-                        limit_str = f"ручной выбор {len(selected_item_ids)} шт."
-                    elif limit is not None:
-                        limit_str = str(limit)
-                    else:
-                        limit_str = "Все"
-                    if skip_scan:
-                        self._current_task_title = f"Перенос из базы: {prof} ({limit_str})"
-                    else:
-                        self._current_task_title = f"Скан и перенос: {prof} (лимит: {limit_str})"
-                    if category_key is None and selected_item_ids is None and not skip_scan:
-                        report_text = await asyncio.to_thread(self._execute_scan_and_transfer_sync, prof, limit)
-                    else:
+                    elif kind == "scan_and_transfer":
+                        prof = job.get("profile", "")
+                        limit = job.get("limit")
+                        category_key = job.get("category_key")
+                        selected_item_ids = job.get("selected_item_ids")
+                        skip_scan = bool(job.get("skip_scan", False))
+                        if selected_item_ids is not None:
+                            limit_str = f"ручной выбор {len(selected_item_ids)} шт."
+                        elif limit is not None:
+                            limit_str = str(limit)
+                        else:
+                            limit_str = "Все"
+                        if skip_scan:
+                            self._current_task_title = f"Перенос из базы: {prof} ({limit_str})"
+                        else:
+                            self._current_task_title = f"Скан и перенос: {prof} (лимит: {limit_str})"
+                        if category_key is None and selected_item_ids is None and not skip_scan:
+                            report_text = await asyncio.to_thread(self._execute_scan_and_transfer_sync, prof, limit)
+                        else:
+                            report_text = await asyncio.to_thread(
+                                self._execute_scan_and_transfer_sync,
+                                prof,
+                                limit,
+                                category_key,
+                                selected_item_ids,
+                                skip_scan,
+                            )
+                        await self._send_report(chat_id, report_text)
+
+                    elif kind == "scan_my_items":
+                        user_id = job.get("user_id")
+                        on_complete_cb = job.get("on_complete_cb")
+                        self._current_task_title = "Сканирование моих объявлений (/uk/my/clothes)"
+                        scan_result = await asyncio.to_thread(self._execute_scan_my_items_sync)
+                        if not scan_result.get("ok"):
+                            err_msg = scan_result.get("error") or "❌ Ошибка сканирования /uk/my/clothes."
+                            await self._send_report(chat_id, err_msg)
+                        elif on_complete_cb is not None:
+                            await on_complete_cb(chat_id, user_id, scan_result)
+                        else:
+                            items_found = scan_result.get("items") or []
+                            await self._send_report(
+                                chat_id,
+                                f"✅ Найдено моих активных объявлений: {len(items_found)} шт.",
+                            )
+
+                    elif kind == "relist":
+                        limit = job.get("limit")
+                        category_key = job.get("category_key")
+                        item_ids = job.get("item_ids")
+                        my_items = job.get("my_items")
+                        if item_ids is not None:
+                            self._current_task_title = f"Перевыставление моих товаров (выбрано {len(item_ids)} шт.)"
+                        else:
+                            self._current_task_title = f"Перевыставление моих товаров ({limit or 5} самых старых)"
                         report_text = await asyncio.to_thread(
-                            self._execute_scan_and_transfer_sync,
-                            prof,
+                            self._execute_relist_sync,
                             limit,
                             category_key,
-                            selected_item_ids,
-                            skip_scan,
+                            item_ids,
+                            my_items,
                         )
-                    await self._send_report(chat_id, report_text)
+                        await self._send_report(chat_id, report_text)
 
-                elif kind == "scan_my_items":
-                    user_id = job.get("user_id")
-                    on_complete_cb = job.get("on_complete_cb")
-                    self._current_task_title = "Сканирование моих объявлений (/uk/my/clothes)"
-                    scan_result = await asyncio.to_thread(self._execute_scan_my_items_sync)
-                    if not scan_result.get("ok"):
-                        err_msg = scan_result.get("error") or "❌ Ошибка сканирования /uk/my/clothes."
-                        await self._send_report(chat_id, err_msg)
-                    elif on_complete_cb is not None:
-                        await on_complete_cb(chat_id, user_id, scan_result)
-                    else:
-                        items_found = scan_result.get("items") or []
-                        await self._send_report(
-                            chat_id,
-                            f"✅ Найдено моих активных объявлений: {len(items_found)} шт.",
+                    elif kind == "isolated_relist":
+                        target_urls = job.get("urls") or []
+                        profile_dir = job.get("chrome_profile_dir") or MOM_CHROME_PROFILE_DIR
+                        cookies_path = job.get("cookies_file") or MOM_COOKIES_FILE
+                        self._current_task_title = f"Изолированное перевыставление ({len(target_urls)} шт.)"
+                        report_text = await asyncio.to_thread(
+                            self._execute_isolated_relist_sync,
+                            target_urls,
+                            profile_dir,
+                            cookies_path,
                         )
-
-                elif kind == "relist":
-                    limit = job.get("limit")
-                    category_key = job.get("category_key")
-                    item_ids = job.get("item_ids")
-                    my_items = job.get("my_items")
-                    if item_ids is not None:
-                        self._current_task_title = f"Перевыставление моих товаров (выбрано {len(item_ids)} шт.)"
-                    else:
-                        self._current_task_title = f"Перевыставление моих товаров ({limit or 5} самых старых)"
-                    report_text = await asyncio.to_thread(
-                        self._execute_relist_sync,
-                        limit,
-                        category_key,
-                        item_ids,
-                        my_items,
-                    )
-                    await self._send_report(chat_id, report_text)
+                        await self._send_report(chat_id, report_text)
 
             except asyncio.CancelledError:
                 self._task_queue.task_done()
@@ -1923,6 +2039,45 @@ class TgWorkerManager:
                 browser.close()
             worker_lock.release()
 
+    def _execute_isolated_relist_sync(
+        self,
+        urls: list[str],
+        chrome_profile_dir: str,
+        cookies_file: str,
+    ) -> str:
+        """Запускает изолированное перевыставление под общим lock-файлом Chrome."""
+        if not urls:
+            return "ℹ️ Не найдено ссылок для перевыставления."
+
+        base_title = f"Изолированное перевыставление (0/{len(urls)})"
+        worker_lock = InterProcessFileLock(self.lock_path)
+
+        try:
+            if not self._acquire_chrome_lock_sync(worker_lock, base_title):
+                return "⏹️ Перевыставление отменено (остановка бота)."
+
+            def on_item_start(_item_url, index_num, total_count):
+                self._current_task_title = f"Изолированное перевыставление ({index_num}/{total_count})"
+
+            def should_stop():
+                return self._stopping
+
+            summary = run_isolated_relist_by_urls(
+                urls=urls,
+                chrome_profile_dir=chrome_profile_dir,
+                cookies_file=cookies_file,
+                headless=True,
+                should_stop_fn=should_stop,
+                on_item_start_fn=on_item_start,
+            )
+            return build_isolated_relist_report(summary)
+        except Exception as err:
+            logger.error(f"Сбой при изолированном перевыставлении: {err}", exc_info=True)
+            short_err = summarize_error_reason(str(err))
+            return f"❌ Не удалось выполнить перевыставление: {short_err}"
+        finally:
+            worker_lock.release()
+
 
 def create_bot_router(
     queue_store: TgQueueStore,
@@ -1932,6 +2087,9 @@ def create_bot_router(
     power_controller: PowerSleepController,
     scan_state: ScanSelectionState = None,
     relist_state: RelistSelectionState = None,
+    mom_user_id: int | None = None,
+    mom_chrome_profile_dir: str = MOM_CHROME_PROFILE_DIR,
+    mom_cookies_file: str = MOM_COOKIES_FILE,
 ) -> Router:
     """Создаёт и настраивает Router со всеми командами, кнопками меню и приёмом ссылок."""
     router = Router()
@@ -1963,6 +2121,28 @@ def create_bot_router(
             return int(callback.from_user.id)
         return None
 
+    def _is_mom_user_id(user_id) -> bool:
+        if mom_user_id is None or user_id is None:
+            return False
+        parsed_uid = parse_optional_tg_user_id(user_id)
+        if parsed_uid is None:
+            return False
+        return parsed_uid == mom_user_id
+
+    def _is_mom_message(message: Message) -> bool:
+        if mom_user_id is None:
+            return False
+        if message.from_user is None:
+            return False
+        return _is_mom_user_id(getattr(message.from_user, "id", None))
+
+    def _is_mom_callback(callback: CallbackQuery) -> bool:
+        if mom_user_id is None:
+            return False
+        if callback.from_user is None:
+            return False
+        return _is_mom_user_id(getattr(callback.from_user, "id", None))
+
     def _build_profile_mode_text(profile_name: str) -> str:
         stats = profile_store.get_stats(profile_name)
         return (
@@ -1974,6 +2154,13 @@ def create_bot_router(
 
     @router.message(Command("start", "menu"))
     async def handle_start(message: Message):
+        if _is_mom_message(message):
+            await message.answer(
+                MOM_START_GREETING,
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
         await message.answer(
             "🤖 Фоновый бот Shafa Parser активен.\n\n"
             "• Отправьте или перешлите сообщения со ссылками shafa.ua — они склеятся (debounce 6 сек), "
@@ -1985,6 +2172,13 @@ def create_bot_router(
     @router.message(Command("status"))
     @router.message(F.text == BTN_STATUS_QUEUE)
     async def handle_status(message: Message):
+        if _is_mom_message(message):
+            await message.answer(
+                MOM_START_GREETING,
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
         current_task = worker.current_task_title
         if current_task:
             task_line = f"⚙️ Выполняется: {current_task}"
@@ -2017,6 +2211,13 @@ def create_bot_router(
 
     @router.message(F.text == BTN_AUDIT_SOLD)
     async def handle_audit_menu(message: Message):
+        if _is_mom_message(message):
+            await message.answer(
+                MOM_START_GREETING,
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
         profiles = profile_store.get_saved_profiles()
         if not profiles:
             await message.answer(
@@ -2033,6 +2234,13 @@ def create_bot_router(
 
     @router.message(F.text == BTN_SCAN_AND_TRANSFER)
     async def handle_scan_menu(message: Message):
+        if _is_mom_message(message):
+            await message.answer(
+                MOM_START_GREETING,
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
         profiles = get_scannable_donor_profiles(profile_store)
         if not profiles:
             await message.answer(
@@ -2059,6 +2267,13 @@ def create_bot_router(
 
     @router.message(F.text == BTN_RELIST_OLD)
     async def handle_relist_menu(message: Message):
+        if _is_mom_message(message):
+            await message.answer(
+                MOM_START_GREETING,
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
         user_id = _resolve_user_id_from_message(message)
         chat_id = int(message.chat.id)
         session = relist_store.get(user_id)
@@ -2107,6 +2322,10 @@ def create_bot_router(
             "Сразу после завершения откроется выбор категорий.",
             reply_markup=build_main_menu_keyboard(),
         )
+
+    @router.callback_query(_is_mom_callback)
+    async def handle_mom_callback_blocked(callback: CallbackQuery):
+        await callback.answer("Эта кнопка недоступна.", show_alert=True)
 
     @router.callback_query(F.data == "noop")
     async def handle_callback_noop(callback: CallbackQuery):
@@ -2893,6 +3112,28 @@ def create_bot_router(
     @router.message()
     async def handle_incoming_message(message: Message):
         urls = extract_shafa_urls_from_message(message)
+        if _is_mom_message(message):
+            if not urls:
+                await message.answer(
+                    MOM_START_GREETING,
+                    reply_markup=ReplyKeyboardRemove(),
+                )
+                return
+
+            chat_id = int(message.chat.id)
+            await worker.enqueue_isolated_relist(
+                chat_id=chat_id,
+                urls=urls,
+                chrome_profile_dir=mom_chrome_profile_dir,
+                cookies_file=mom_cookies_file,
+            )
+            await message.answer(
+                f"⏳ Ссылки приняты в очередь на перевыставление ({len(urls)} шт.).\n"
+                "Как закончу — пришлю новые ссылки!",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
         if not urls:
             await message.answer(
                 "Отправьте или перешлите ссылки на товары shafa.ua, либо выберите действие в меню 👇",
@@ -2934,12 +3175,25 @@ async def async_main():
     raw_allowed_ids = os.getenv("TG_ALLOWED_IDS", "").strip()
     allowed_ids = parse_allowed_ids(raw_allowed_ids)
 
+    mom_user_id = parse_optional_tg_user_id(os.getenv("MOM_TG_USER_ID"))
+    if mom_user_id is None:
+        mom_user_id = MOM_TG_USER_ID
+
+    mom_chrome_profile_dir = resolve_config_path(
+        os.getenv("MOM_CHROME_PROFILE_DIR"),
+        MOM_CHROME_PROFILE_DIR,
+    )
+    mom_cookies_file = resolve_config_path(
+        os.getenv("MOM_COOKIES_FILE"),
+        MOM_COOKIES_FILE,
+    )
+
     if not bot_token:
         logger.error("TG_BOT_TOKEN не задан в .env! Укажите токен бота и перезапустите tg_bot.py.")
         return
 
-    if not allowed_ids:
-        logger.error("TG_ALLOWED_IDS пуст или некорректен в .env! Бот не будет отвечать никому до настройки.")
+    if not allowed_ids and mom_user_id is None:
+        logger.error("TG_ALLOWED_IDS и MOM_TG_USER_ID пусты в .env! Бот не будет отвечать никому до настройки.")
 
     instance_lock = InterProcessFileLock(TG_BOT_INSTANCE_LOCK_PATH)
     if not instance_lock.acquire(blocking=False):
@@ -2949,7 +3203,7 @@ async def async_main():
     bot = Bot(token=bot_token)
     dp = Dispatcher()
 
-    auth_middleware = AllowedUsersMiddleware(allowed_ids)
+    auth_middleware = AllowedUsersMiddleware(allowed_ids, mom_user_id=mom_user_id)
     dp.message.outer_middleware(auth_middleware)
     dp.callback_query.outer_middleware(auth_middleware)
 
@@ -3005,6 +3259,9 @@ async def async_main():
         worker=worker,
         debouncer=debouncer,
         power_controller=power_controller,
+        mom_user_id=mom_user_id,
+        mom_chrome_profile_dir=mom_chrome_profile_dir,
+        mom_cookies_file=mom_cookies_file,
     )
     dp.include_router(router)
 
@@ -3021,7 +3278,13 @@ async def async_main():
         logger.info(f"Подхват необработанных ссылок из tg_queue.json: {len(existing_pending)} шт.")
         await worker.enqueue_publish_links(chat_id=resume_chat_id)
 
-    logger.info(f"🚀 Telegram-бот запущен (разрешённых пользователей: {len(allowed_ids)}).")
+    if mom_user_id is not None:
+        mom_status_str = f"включён (ID {mom_user_id})"
+    else:
+        mom_status_str = "отключён"
+    logger.info(
+        f"🚀 Telegram-бот запущен (админов: {len(allowed_ids)}, режим mom: {mom_status_str})."
+    )
     try:
         await dp.start_polling(bot)
     finally:

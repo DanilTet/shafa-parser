@@ -3,9 +3,17 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from aiogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove
+
 import src.sync.profile_store as profile_store_module
+import src.utils.state_manager as state_manager_module
 from src.browser.manager import BrowserManager
-from src.config import TG_DEBOUNCE_SECONDS
+from src.config import (
+    MOM_CHROME_PROFILE_DIR,
+    MOM_COOKIES_FILE,
+    MOM_TG_USER_ID,
+    TG_DEBOUNCE_SECONDS,
+)
 from src.models import Product
 from src.publisher.poster import check_published_item_status, deactivate_my_item
 from src.scraper.parser import DonorItemUnavailableError
@@ -14,6 +22,7 @@ from src.sync.pipeline_runner import (
     PipelineRunner,
     fetch_my_item_live_stats,
     filter_my_active_items,
+    run_isolated_relist_by_urls,
     summarize_my_active_categories,
 )
 from src.sync.profile_store import ProfileStore
@@ -25,8 +34,13 @@ from src.utils.display_utils import (
 from src.utils.lock_utils import InterProcessFileLock
 from src.utils.state_manager import load_state
 from tg_bot import (
+    BTN_AUDIT_SOLD,
     BTN_RELIST_OLD,
     BTN_SCAN_AND_TRANSFER,
+    BTN_STATUS_QUEUE,
+    MOM_START_GREETING,
+    ROLE_ADMIN,
+    ROLE_MOM,
     TG_MANUAL_PROFILE_NAME,
     AllowedUsersMiddleware,
     LinkDebounceCollector,
@@ -36,6 +50,7 @@ from tg_bot import (
     TgWorkerManager,
     build_categories_menu,
     build_category_volume_menu,
+    build_isolated_relist_report,
     build_main_menu_keyboard,
     build_manual_selection_menu,
     build_publication_report,
@@ -57,6 +72,7 @@ from tg_bot import (
     is_user_allowed,
     normalize_shafa_url,
     parse_allowed_ids,
+    resolve_user_role,
     split_telegram_message,
     summarize_error_reason,
 )
@@ -2345,4 +2361,437 @@ def test_logger_strips_emojis_cleanly():
     assert "❌" not in cleaned
     assert "⏭️" not in cleaned
     assert cleaned == "Товар выставлен! Пропущено (дубль) — 500 грн"
+
+
+# =============================================================================
+# Изолированный режим для второго аккаунта (роль "mom")
+# =============================================================================
+
+
+def test_mom_role_routing_access_and_shared_worker_queue(tmp_path, monkeypatch):
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+
+    # Проверяем конфиг по умолчанию
+    assert MOM_CHROME_PROFILE_DIR.endswith("chrome_profile_mom")
+    assert MOM_COOKIES_FILE.endswith("mom_cookies.json")
+    assert MOM_TG_USER_ID is None or isinstance(MOM_TG_USER_ID, int)
+
+    # 1. Проверяем определение ролей и AllowedUsersMiddleware
+    admin_id = 100100
+    mom_id = 200200
+    stranger_id = 999999
+    assert resolve_user_role(admin_id, {admin_id}, mom_user_id=mom_id) == ROLE_ADMIN
+    assert resolve_user_role(mom_id, {admin_id}, mom_user_id=mom_id) == ROLE_MOM
+    assert resolve_user_role(stranger_id, {admin_id}, mom_user_id=mom_id) is None
+
+    async def run_scenario():
+        middleware = AllowedUsersMiddleware({admin_id}, mom_user_id=mom_id)
+        received_roles = []
+
+        async def fake_handler(event, data):
+            received_roles.append(data.get("user_role"))
+            return data.get("user_role")
+
+        admin_res = await middleware(
+            fake_handler,
+            SimpleNamespace(from_user=SimpleNamespace(id=admin_id)),
+            {},
+        )
+        mom_res = await middleware(
+            fake_handler,
+            SimpleNamespace(from_user=SimpleNamespace(id=mom_id)),
+            {},
+        )
+        stranger_res = await middleware(
+            fake_handler,
+            SimpleNamespace(from_user=SimpleNamespace(id=stranger_id)),
+            {},
+        )
+        assert admin_res == ROLE_ADMIN
+        assert mom_res == ROLE_MOM
+        assert stranger_res is None
+        assert received_roles == [ROLE_ADMIN, ROLE_MOM]
+
+        # 2. Проверяем маршрутизацию в роутере (роль mom vs admin)
+        queue_file = str(tmp_path / "tg_queue.json")
+        queue_store = TgQueueStore(queue_file)
+        profile_store = ProfileStore()
+        profile_store.save_profile("elena_tet", {})
+
+        mock_worker = MagicMock()
+        mock_worker.bot = MagicMock()
+        mock_worker.enqueue_isolated_relist = AsyncMock()
+        mock_worker.enqueue_audit = AsyncMock()
+        mock_worker.enqueue_scan_my_items = AsyncMock()
+        mock_worker.current_task_title = None
+        mock_worker.queued_tasks_count = 0
+
+        mock_debouncer = MagicMock()
+        mock_debouncer.buffered_urls_count.return_value = 0
+        mock_power = MagicMock()
+        mock_power.is_sleep_blocked = True
+
+        mom_profile_dir = str(tmp_path / "chrome_profile_mom")
+        mom_cookies_file = str(tmp_path / "mom_cookies.json")
+
+        router = create_bot_router(
+            queue_store=queue_store,
+            profile_store=profile_store,
+            worker=mock_worker,
+            debouncer=mock_debouncer,
+            power_controller=mock_power,
+            mom_user_id=mom_id,
+            mom_chrome_profile_dir=mom_profile_dir,
+            mom_cookies_file=mom_cookies_file,
+        )
+
+        async def dispatch_message(user_id: int, text_val: str):
+            msg = SimpleNamespace(
+                text=text_val,
+                caption=None,
+                entities=None,
+                caption_entities=None,
+                chat=SimpleNamespace(id=user_id),
+                from_user=SimpleNamespace(id=user_id),
+                answer=AsyncMock(),
+            )
+            for h in router.message.handlers:
+                passed, data = await h.check(msg, bot=mock_worker.bot)
+                if passed:
+                    await h.call(msg, **data)
+                    return msg
+            raise AssertionError(f"Handler not found for {text_val}")
+
+        async def dispatch_callback(user_id: int, cb_data: str):
+            cb = SimpleNamespace(
+                data=cb_data,
+                from_user=SimpleNamespace(id=user_id),
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=user_id),
+                    edit_text=AsyncMock(),
+                ),
+                answer=AsyncMock(),
+            )
+            for h in router.callback_query.handlers:
+                passed, data = await h.check(cb, bot=mock_worker.bot)
+                if passed:
+                    await h.call(cb, **data)
+                    return cb
+            raise AssertionError(f"Callback handler not found for {cb_data}")
+
+        # /start для мамы: короткое приветствие без админских кнопок
+        mom_start_msg = await dispatch_message(mom_id, "/start")
+        assert mom_start_msg.answer.await_count == 1
+        mom_start_args = mom_start_msg.answer.await_args
+        assert mom_start_args.args[0] == MOM_START_GREETING
+        assert isinstance(mom_start_args.kwargs.get("reply_markup"), ReplyKeyboardRemove)
+
+        # /start для админа: полное меню с кнопками
+        admin_start_msg = await dispatch_message(admin_id, "/start")
+        assert admin_start_msg.answer.await_count == 1
+        assert isinstance(
+            admin_start_msg.answer.await_args.kwargs.get("reply_markup"),
+            ReplyKeyboardMarkup,
+        )
+
+        # Попытка мамы нажать админские кнопки или callback не запускает админские задачи
+        mom_audit_msg = await dispatch_message(mom_id, BTN_AUDIT_SOLD)
+        assert mom_audit_msg.answer.await_args.args[0] == MOM_START_GREETING
+        mom_relist_msg = await dispatch_message(mom_id, BTN_RELIST_OLD)
+        assert mom_relist_msg.answer.await_args.args[0] == MOM_START_GREETING
+        mom_status_msg = await dispatch_message(mom_id, BTN_STATUS_QUEUE)
+        assert mom_status_msg.answer.await_args.args[0] == MOM_START_GREETING
+        assert mock_worker.enqueue_scan_my_items.await_count == 0
+
+        mom_cb = await dispatch_callback(mom_id, "audit_run:__all__")
+        assert mom_cb.answer.await_count == 1
+        assert mock_worker.enqueue_audit.await_count == 0
+
+        # Сообщение со ссылками от мамы ставится в isolated_relist и НЕ трогает tg_queue.json
+        mom_links_text = (
+            "https://shafa.ua/uk/women/platya/501-mom-suknya\n"
+            "https://shafa.ua/uk/women/kofty/502-mom-kofta"
+        )
+        mom_links_msg = await dispatch_message(mom_id, mom_links_text)
+        assert mom_links_msg.answer.await_count == 1
+        assert isinstance(
+            mom_links_msg.answer.await_args.kwargs.get("reply_markup"),
+            ReplyKeyboardRemove,
+        )
+        assert mock_worker.enqueue_isolated_relist.await_count == 1
+        enq_kwargs = mock_worker.enqueue_isolated_relist.await_args.kwargs
+        assert enq_kwargs["chat_id"] == mom_id
+        assert enq_kwargs["urls"] == [
+            "https://shafa.ua/uk/women/platya/501-mom-suknya",
+            "https://shafa.ua/uk/women/kofty/502-mom-kofta",
+        ]
+        assert enq_kwargs["chrome_profile_dir"] == mom_profile_dir
+        assert enq_kwargs["cookies_file"] == mom_cookies_file
+        assert queue_store.pending_count() == 0
+        assert mock_debouncer.record_message_links.call_count == 0
+
+        # 3. Проверяем общую последовательную очередь TgWorkerManager (Lock / отсутствие конфликтов)
+        real_bot = MagicMock()
+        real_bot.send_message = AsyncMock()
+        real_worker = TgWorkerManager(
+            bot=real_bot,
+            queue_store=queue_store,
+            profile_store=profile_store,
+            lock_path=str(tmp_path / "shared_worker.lock"),
+            runner_state_path=str(tmp_path / "state.json"),
+        )
+
+        trace = []
+
+        def fake_admin_audit(prof):
+            trace.append(f"start_admin:{prof}")
+            import time as _time
+            _time.sleep(0.03)
+            trace.append(f"end_admin:{prof}")
+            return "Admin audit ok"
+
+        def fake_mom_isolated(urls, profile_dir, cookies_file):
+            trace.append(f"start_mom:{len(urls)}")
+            import time as _time
+            _time.sleep(0.03)
+            trace.append(f"end_mom:{len(urls)}")
+            return build_isolated_relist_report({
+                "authorized": True,
+                "relisted_items": [{
+                    "title": "Сукня мами",
+                    "my_item_url": "https://shafa.ua/uk/women/platya/9501-mom-suknya",
+                    "donor_url": urls[0],
+                }],
+                "rejected_items": [{
+                    "title": "Кофта мами",
+                    "my_item_url": "https://shafa.ua/uk/women/kofty/9502-mom-kofta",
+                    "donor_url": urls[1],
+                }],
+                "failed_items": [],
+                "stopped": False,
+            })
+
+        real_worker._execute_audit_sync = fake_admin_audit
+        real_worker._execute_isolated_relist_sync = fake_mom_isolated
+
+        real_worker.start()
+        try:
+            await real_worker.enqueue_audit(chat_id=admin_id, profile_name="elena_tet")
+            await real_worker.enqueue_isolated_relist(
+                chat_id=mom_id,
+                urls=[
+                    "https://shafa.ua/uk/women/platya/501-mom-suknya",
+                    "https://shafa.ua/uk/women/kofty/502-mom-kofta",
+                ],
+                chrome_profile_dir=mom_profile_dir,
+                cookies_file=mom_cookies_file,
+            )
+            await asyncio.wait_for(real_worker._task_queue.join(), timeout=3.0)
+        finally:
+            await real_worker.stop()
+
+        assert trace == [
+            "start_admin:elena_tet",
+            "end_admin:elena_tet",
+            "start_mom:2",
+            "end_mom:2",
+        ]
+        assert real_bot.send_message.await_count == 2
+        mom_report_text = real_bot.send_message.await_args_list[1].kwargs["text"]
+        assert "https://shafa.ua/uk/women/platya/9501-mom-suknya" in mom_report_text
+        assert "Відхилено" in mom_report_text
+        assert "https://shafa.ua/uk/women/kofty/9502-mom-kofta" in mom_report_text
+
+    asyncio.run(run_scenario())
+
+
+def test_run_isolated_relist_by_urls_isolation_and_deactivation_guard(tmp_path, monkeypatch):
+    # Подготавливаем файлы основного аккаунта, которые НЕ ДОЛЖНЫ изменяться или читаться
+    profiles_dir = tmp_path / "sync_profiles"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    main_profile_file = profiles_dir / "elena_tet.json"
+    main_state_file = tmp_path / "state.json"
+    main_meta_file = tmp_path / "my_items_meta.json"
+
+    initial_profile_raw = json.dumps(
+        {"777": {"item_id": "777", "my_item_id": "101", "status": "published"}},
+        ensure_ascii=False,
+    )
+    initial_state_raw = json.dumps(
+        {"urls": [], "completed_urls": {"https://shafa.ua/uk/p/101": {"status": "success"}}},
+        ensure_ascii=False,
+    )
+    initial_meta_raw = json.dumps(
+        {"101": {"published_at": "2026-01-01T10:00:00", "published_date": "01.01.2026"}},
+        ensure_ascii=False,
+    )
+
+    main_profile_file.write_text(initial_profile_raw, encoding="utf-8")
+    main_state_file.write_text(initial_state_raw, encoding="utf-8")
+    main_meta_file.write_text(initial_meta_raw, encoding="utf-8")
+
+    monkeypatch.setattr(profile_store_module, "SYNC_PROFILES_DIR", str(profiles_dir))
+    monkeypatch.setattr(profile_store_module, "MY_ITEMS_META_PATH", str(main_meta_file))
+    monkeypatch.setattr(state_manager_module, "STATE_FILE_PATH", str(main_state_file))
+
+    mom_profile_dir = str(tmp_path / "chrome_profile_mom")
+    mom_cookies_file = str(tmp_path / "mom_cookies.json")
+
+    call_log = []
+    captured_gql_cookies_path = []
+    captured_browser_profile_path = []
+
+    class FakeGqlClient:
+        def __init__(self, cookies_path=None, auto_load_cookies=True):
+            captured_gql_cookies_path.append(cookies_path)
+            self.cookies_path = cookies_path
+            self.session = SimpleNamespace(cookies={"sessionid": "mom_cookie"})
+
+        def sync_cookies_from_driver(self, driver, save_to_file=True):
+            return 1
+
+        def close(self):
+            pass
+
+    class FakeApiPoster:
+        def __init__(self, client=None):
+            self.client = client
+
+    class FakeBrowser:
+        def __init__(
+            self,
+            use_secondary_monitor=False,
+            hidden_mode=False,
+            profile_path=None,
+            auto_start=True,
+            headless=True,
+        ):
+            captured_browser_profile_path.append(profile_path)
+            self.driver = None
+
+        def is_authorized(self):
+            return True
+
+        def close(self):
+            pass
+
+    class FakeParser:
+        def parse_item(self, url, fallback_driver=None):
+            call_log.append(f"parse:{url}")
+            return Product(
+                title=f"Товар {url.rsplit('/', 1)[-1]}",
+                price="500",
+                description="Опис",
+                condition="Ідеальний",
+                brand="Zara",
+                original_url=url,
+                downloaded_images=["img1.jpg"],
+            )
+
+        def close(self):
+            pass
+
+    class FakePoster:
+        def __init__(
+            self,
+            use_secondary_monitor=False,
+            hidden_mode=False,
+            browser_manager=None,
+            headless=True,
+            api_poster=None,
+        ):
+            self._api_poster = api_poster
+
+        def is_api_authorized(self):
+            return True
+
+        def deactivate_my_item(self, driver=None, my_item_id=None, my_item_url=None):
+            call_log.append(f"deactivate:{my_item_id}")
+            if my_item_id == "102":
+                return False
+            return True
+
+        def publish(self, product, images, deactivate_original=False, auto_publish=True):
+            call_log.append(f"publish:{product.original_url}")
+            if "101-" in product.original_url:
+                return "https://shafa.ua/uk/women/platya/9101-mom-suknya"
+            if "103-" in product.original_url:
+                return "https://shafa.ua/uk/women/kofty/9103-mom-kofta"
+            return "https://shafa.ua/uk/women/9999-unexpected"
+
+    def fake_check_status(new_url, cookies=None):
+        call_log.append(f"check_status:{new_url}")
+        assert cookies == {"sessionid": "mom_cookie"}
+        if "9103-" in new_url:
+            return "rejected"
+        return "active"
+
+    urls_input = [
+        "https://shafa.ua/uk/women/platya/101-mom-suknya",
+        "https://shafa.ua/uk/women/kurtki/102-mom-kurtka",
+        "https://shafa.ua/uk/women/kofty/103-mom-kofta",
+    ]
+
+    with patch("src.sync.pipeline_runner.prepare_image_folder"), \
+         patch("src.sync.pipeline_runner.prepare_images_for_upload", return_value=["crop.jpg"]), \
+         patch("src.sync.pipeline_runner.ShafaGraphQLClient", FakeGqlClient), \
+         patch("src.sync.pipeline_runner.ShafaApiPoster", FakeApiPoster), \
+         patch("src.sync.pipeline_runner.BrowserManager", FakeBrowser), \
+         patch("src.sync.pipeline_runner.ShafaPoster", FakePoster), \
+         patch("src.sync.pipeline_runner.ShafaParser", FakeParser), \
+         patch("src.sync.pipeline_runner.POST_PUBLISH_STATUS_CHECK_DELAY", 0.0), \
+         patch("src.sync.pipeline_runner.check_published_item_status", side_effect=fake_check_status):
+        summary = run_isolated_relist_by_urls(
+            urls=urls_input,
+            chrome_profile_dir=mom_profile_dir,
+            cookies_file=mom_cookies_file,
+            pause_min=0.0,
+            pause_max=0.0,
+        )
+
+    # 1. Использованы строго переданные профиль Chrome и файл cookies
+    assert captured_gql_cookies_path == [mom_cookies_file]
+    assert captured_browser_profile_path == [mom_profile_dir]
+
+    # 2. Порядок операций: при сбое деактивации 102 публикация НЕ вызывалась
+    assert call_log == [
+        "parse:https://shafa.ua/uk/women/platya/101-mom-suknya",
+        "deactivate:101",
+        "publish:https://shafa.ua/uk/women/platya/101-mom-suknya",
+        "check_status:https://shafa.ua/uk/women/platya/9101-mom-suknya",
+        "parse:https://shafa.ua/uk/women/kurtki/102-mom-kurtka",
+        "deactivate:102",
+        "parse:https://shafa.ua/uk/women/kofty/103-mom-kofta",
+        "deactivate:103",
+        "publish:https://shafa.ua/uk/women/kofty/103-mom-kofta",
+        "check_status:https://shafa.ua/uk/women/kofty/9103-mom-kofta",
+    ]
+
+    # 3. Корректная структура отчёта
+    assert summary["authorized"] is True
+    assert summary["total"] == 3
+    assert summary["relisted"] == 1
+    assert summary["rejected"] == 1
+    assert summary["failed"] == 1
+    assert summary["relisted_items"][0]["my_item_url"] == "https://shafa.ua/uk/women/platya/9101-mom-suknya"
+    assert summary["rejected_items"][0]["my_item_url"] == "https://shafa.ua/uk/women/kofty/9103-mom-kofta"
+    assert summary["failed_items"][0]["old_my_item_id"] == "102"
+
+    # 4. Полная изоляция: файлы основного аккаунта не изменились и новые не появились
+    assert main_profile_file.read_text(encoding="utf-8") == initial_profile_raw
+    assert main_state_file.read_text(encoding="utf-8") == initial_state_raw
+    assert main_meta_file.read_text(encoding="utf-8") == initial_meta_raw
+    saved_profile_names = []
+    for entry in profiles_dir.iterdir():
+        saved_profile_names.append(entry.name)
+    assert saved_profile_names == ["elena_tet.json"]
+
+    # 5. Отчёт для мамы содержит новую ссылку, предупреждение про «Відхилено» и ошибку снятия
+    report_text = build_isolated_relist_report(summary)
+    assert "https://shafa.ua/uk/women/platya/9101-mom-suknya" in report_text
+    assert "Відхилено" in report_text
+    assert "https://shafa.ua/uk/women/kofty/9103-mom-kofta" in report_text
+    assert "https://shafa.ua/uk/women/kurtki/102-mom-kurtka" in report_text
 

@@ -15,12 +15,15 @@ from datetime import datetime
 import os
 import random
 import re
+import shutil
+import tempfile
 import time
 import requests
 from selenium.webdriver.common.by import By
 
 import src.config as app_config
 from src.api.shafa_graphql import ShafaGraphQLClient
+from src.browser.manager import BrowserManager
 from src.config import (
     CROPPED_FOLDER,
     HASH_IMAGES_ON_PUBLISH,
@@ -29,11 +32,13 @@ from src.config import (
     MANUAL_BATCH_SIZE,
     PAUSE_BETWEEN_ITEMS_MAX,
     PAUSE_BETWEEN_ITEMS_MIN,
+    SAVE_FOLDER,
     SELECTOR_AUTH_FORM_OR_PROFILE_XPATH,
     SELECTOR_AUTH_LOGIN_BUTTON_XPATH,
 )
-from src.publisher.poster import check_published_item_status, deactivate_my_item
-from src.scraper.parser import DonorItemUnavailableError
+from src.publisher.api_poster import ShafaApiPoster
+from src.publisher.poster import ShafaPoster, check_published_item_status, deactivate_my_item
+from src.scraper.parser import DonorItemUnavailableError, ShafaParser
 from src.scraper.profile_scanner import ProfileScanner
 from src.sync.category_utils import (
     DEFAULT_CATEGORY_KEY,
@@ -47,7 +52,7 @@ from src.sync.profile_store import (
     remove_my_item_meta,
     save_my_item_published_date,
 )
-from src.utils.file_utils import save_product_to_json, save_product_to_txt
+from src.utils.file_utils import prepare_image_folder, save_product_to_json, save_product_to_txt
 from src.utils.image_hash_utils import compute_gallery_phashes_from_files, get_gallery_phashes
 from src.utils.image_utils import prepare_images_for_upload
 from src.utils.logger import logger
@@ -2706,3 +2711,407 @@ class PipelineRunner:
             "rejected_items": rejected_items,
             "updated_profiles": updated_profiles_all,
         }
+
+
+def _extract_isolated_request_cookies(gql_client, browser):
+    """Извлекает cookies строго из изолированного API-клиента или изолированного браузера."""
+    if gql_client is not None:
+        api_session = getattr(gql_client, "session", None)
+        if api_session is not None:
+            session_cookies = getattr(api_session, "cookies", None)
+            if session_cookies is not None and len(session_cookies) > 0:
+                return session_cookies
+
+    driver = getattr(browser, "driver", None)
+    if driver is not None:
+        get_cookies_fn = getattr(driver, "get_cookies", None)
+        if callable(get_cookies_fn):
+            try:
+                raw_cookies = get_cookies_fn()
+                if isinstance(raw_cookies, list) and len(raw_cookies) > 0:
+                    cookies_dict = {}
+                    for ck in raw_cookies:
+                        if not isinstance(ck, dict):
+                            continue
+                        ck_name = ck.get("name")
+                        ck_val = ck.get("value")
+                        if ck_name is not None and ck_val is not None:
+                            cookies_dict[str(ck_name)] = str(ck_val)
+                    if cookies_dict:
+                        return cookies_dict
+            except Exception:
+                pass
+    return None
+
+
+def run_isolated_relist_by_urls(
+    urls: list[str],
+    chrome_profile_dir: str,
+    cookies_file: str,
+    headless: bool = True,
+    should_stop_fn=None,
+    on_item_start_fn=None,
+    pause_min: float = PAUSE_BETWEEN_ITEMS_MIN,
+    pause_max: float = PAUSE_BETWEEN_ITEMS_MAX,
+) -> dict:
+    """
+    Полностью изолированное перевыставление списка ссылок для отдельного аккаунта:
+    - работает строго через переданные chrome_profile_dir и cookies_file;
+    - НЕ читает и НЕ изменяет data/sync_profiles/*.json, data/state.json и data/my_items_meta.json;
+    - для каждой ссылки: парсит товар -> снимает старое объявление (если не снялось — не публикует дубль)
+      -> публикует новое -> проверяет статус через check_published_item_status() на «Відхилено»
+      -> возвращает отчёт с новыми ссылками, отклонёнными и ошибками.
+    """
+    resolved_profile_dir = ""
+    if chrome_profile_dir is not None:
+        resolved_profile_dir = str(chrome_profile_dir).strip()
+
+    resolved_cookies_file = ""
+    if cookies_file is not None:
+        resolved_cookies_file = str(cookies_file).strip()
+
+    if not resolved_profile_dir:
+        raise ValueError("chrome_profile_dir обязателен для изолированного перевыставления")
+    if not resolved_cookies_file:
+        raise ValueError("cookies_file обязателен для изолированного перевыставления")
+
+    cleaned_urls = []
+    seen_keys = set()
+    if urls:
+        for raw_url in urls:
+            if raw_url is None:
+                continue
+            url_text = str(raw_url).strip()
+            if not url_text:
+                continue
+            item_id_key = extract_shafa_item_id(url_text)
+            if item_id_key:
+                dedup_key = f"id:{item_id_key}"
+            else:
+                dedup_key = f"url:{url_text}"
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            cleaned_urls.append(url_text)
+
+    relisted_items = []
+    rejected_items = []
+    failed_items = []
+    total_items = len(cleaned_urls)
+    processed = 0
+    total_time = 0.0
+    measured_items = 0
+    stopped = False
+
+    if total_items == 0:
+        return {
+            "total": 0,
+            "processed": 0,
+            "relisted": 0,
+            "rejected": 0,
+            "failed": 0,
+            "avg_time": 0.0,
+            "stopped": False,
+            "authorized": True,
+            "relisted_items": relisted_items,
+            "rejected_items": rejected_items,
+            "failed_items": failed_items,
+        }
+
+    browser = None
+    parser = None
+    gql_client = None
+    isolated_cropped_folder = None
+
+    try:
+        prepare_image_folder(SAVE_FOLDER)
+        isolated_cropped_folder = tempfile.mkdtemp(prefix="shafa_isolated_crop_")
+
+        gql_client = ShafaGraphQLClient(
+            cookies_path=resolved_cookies_file,
+            auto_load_cookies=True,
+        )
+        api_poster = ShafaApiPoster(client=gql_client)
+
+        raw_pub_mode = getattr(app_config, "PUBLISHER_MODE", "api")
+        if raw_pub_mode:
+            publisher_mode = str(raw_pub_mode).strip().lower()
+        else:
+            publisher_mode = "api"
+        auto_start_browser = publisher_mode != "api"
+
+        browser = BrowserManager(
+            use_secondary_monitor=False,
+            hidden_mode=False,
+            profile_path=resolved_profile_dir,
+            auto_start=auto_start_browser,
+            headless=headless,
+        )
+        poster = ShafaPoster(
+            use_secondary_monitor=False,
+            hidden_mode=False,
+            browser_manager=browser,
+            headless=headless,
+            api_poster=api_poster,
+        )
+        parser = ShafaParser()
+
+        is_authorized = False
+        api_auth_fn = getattr(poster, "is_api_authorized", None)
+        if callable(api_auth_fn) and api_auth_fn():
+            is_authorized = True
+        else:
+            if getattr(browser, "driver", None) is None:
+                start_fn = getattr(browser, "start", None)
+                if callable(start_fn):
+                    start_fn()
+            if browser.is_authorized():
+                is_authorized = True
+                driver_now = getattr(browser, "driver", None)
+                if driver_now is not None:
+                    try:
+                        gql_client.sync_cookies_from_driver(driver_now, save_to_file=True)
+                    except Exception as sync_err:
+                        logger.debug(
+                            f"[Изолированный режим] Не удалось обновить cookies из Chrome: {sync_err}"
+                        )
+
+        if not is_authorized:
+            logger.error(
+                f"[Изолированный режим] Авторизация не подтверждена "
+                f"(profile={resolved_profile_dir}, cookies={resolved_cookies_file})."
+            )
+            return {
+                "total": total_items,
+                "processed": 0,
+                "relisted": 0,
+                "rejected": 0,
+                "failed": 0,
+                "avg_time": 0.0,
+                "stopped": True,
+                "authorized": False,
+                "relisted_items": relisted_items,
+                "rejected_items": rejected_items,
+                "failed_items": failed_items,
+            }
+
+        for idx, target_url in enumerate(cleaned_urls):
+            if should_stop_fn is not None and should_stop_fn():
+                logger.info("[Изолированный режим] Перевыставление мягко остановлено.")
+                stopped = True
+                break
+
+            pre_issue = inspect_page_for_session_issue(getattr(browser, "driver", None))
+            if pre_issue is not None:
+                logger.warning(
+                    f"[Изолированный режим] Обнаружена проблема сессии ({pre_issue}), остановка."
+                )
+                stopped = True
+                break
+
+            old_item_id = extract_shafa_item_id(target_url)
+            if on_item_start_fn is not None:
+                on_item_start_fn(target_url, processed + 1, total_items)
+
+            logger.info(
+                f"[Изолированный режим {processed + 1}/{total_items}] Перевыставление: {target_url}"
+            )
+
+            start_time = time.perf_counter()
+            resolved_title = ""
+            resolved_price = ""
+
+            try:
+                # 1. Парсим карточку товара
+                product_data = parser.parse_item(
+                    target_url,
+                    fallback_driver=getattr(browser, "driver", None),
+                )
+                raw_prod_title = getattr(product_data, "title", None)
+                if isinstance(raw_prod_title, str) and raw_prod_title.strip():
+                    resolved_title = raw_prod_title.strip()
+                raw_prod_price = getattr(product_data, "price", None)
+                if raw_prod_price is not None and str(raw_prod_price).strip():
+                    resolved_price = str(raw_prod_price).strip()
+
+                processed_images = prepare_images_for_upload(
+                    product_data.downloaded_images,
+                    isolated_cropped_folder,
+                )
+
+                # 2. Снимаем старое объявление; если не снялось — новую копию не публикуем
+                deactivated_ok = False
+                poster_deactivate = getattr(poster, "deactivate_my_item", None)
+                active_driver = getattr(browser, "driver", None)
+                if callable(poster_deactivate):
+                    deactivated_ok = bool(
+                        poster_deactivate(active_driver, old_item_id, target_url)
+                    )
+                else:
+                    deactivated_ok = bool(
+                        deactivate_my_item(active_driver, old_item_id, target_url)
+                    )
+
+                if deactivated_ok is not True:
+                    if old_item_id:
+                        item_label = f"#{old_item_id}"
+                    else:
+                        item_label = target_url
+                    deact_err = (
+                        f"Не удалось снять старое объявление {item_label} "
+                        "перед перевыставлением — публикация новой копии отменена во избежание дубля"
+                    )
+                    logger.error(f"[Изолированный режим] {deact_err}")
+                    time_spent = round(time.perf_counter() - start_time, 2)
+                    processed += 1
+                    failed_items.append({
+                        "donor_url": target_url,
+                        "old_my_item_id": old_item_id,
+                        "old_my_item_url": target_url,
+                        "title": resolved_title,
+                        "price": resolved_price,
+                        "error": deact_err,
+                        "time_spent": time_spent,
+                    })
+                else:
+                    # 3. Публикуем новое объявление
+                    new_url = poster.publish(
+                        product_data,
+                        processed_images,
+                        deactivate_original=False,
+                        auto_publish=True,
+                    )
+
+                    post_issue = inspect_page_for_session_issue(getattr(browser, "driver", None))
+                    if post_issue is not None:
+                        raise RuntimeError(f"Проблема сессии после публикации ({post_issue})")
+
+                    if not new_url:
+                        raise RuntimeError(
+                            "Публикация не подтверждена: Shafa не вернула URL нового товара"
+                        )
+
+                    new_item_id = extract_shafa_item_id(new_url)
+
+                    # 4. Проверяем статус новой карточки на «Відхилено»
+                    if POST_PUBLISH_STATUS_CHECK_DELAY > 0:
+                        time.sleep(POST_PUBLISH_STATUS_CHECK_DELAY)
+
+                    req_cookies = _extract_isolated_request_cookies(gql_client, browser)
+                    published_status = check_published_item_status(
+                        new_url,
+                        cookies=req_cookies,
+                    )
+
+                    time_spent = round(time.perf_counter() - start_time, 2)
+                    total_time += time_spent
+                    measured_items += 1
+                    processed += 1
+
+                    if published_status == "rejected":
+                        logger.warning(
+                            f"[Изолированный режим] Товар отклонён Шафой (Відхилено): {new_url}"
+                        )
+                        rejected_items.append({
+                            "title": resolved_title,
+                            "price": resolved_price,
+                            "old_my_item_id": old_item_id,
+                            "old_my_item_url": target_url,
+                            "donor_url": target_url,
+                            "my_item_id": new_item_id,
+                            "my_item_url": new_url,
+                            "status": "rejected",
+                            "time_spent": time_spent,
+                        })
+                    else:
+                        logger.info(
+                            f"[Изолированный режим] Перевыставлено #{old_item_id} -> #{new_item_id} "
+                            f"({time_spent}s) {new_url}"
+                        )
+                        relisted_items.append({
+                            "title": resolved_title,
+                            "price": resolved_price,
+                            "old_my_item_id": old_item_id,
+                            "old_my_item_url": target_url,
+                            "donor_url": target_url,
+                            "my_item_id": new_item_id,
+                            "my_item_url": new_url,
+                            "status": published_status,
+                            "time_spent": time_spent,
+                        })
+
+            except Exception as err:
+                time_spent = round(time.perf_counter() - start_time, 2)
+                logger.error(
+                    f"[Изолированный режим] Ошибка перевыставления ({target_url}): {err}",
+                    exc_info=True,
+                )
+                processed += 1
+                failed_items.append({
+                    "donor_url": target_url,
+                    "old_my_item_id": old_item_id,
+                    "old_my_item_url": target_url,
+                    "title": resolved_title,
+                    "price": resolved_price,
+                    "error": str(err),
+                    "time_spent": time_spent,
+                })
+
+                detected_issue = inspect_page_for_session_issue(getattr(browser, "driver", None))
+                if detected_issue is None:
+                    detected_issue = detect_error_session_issue(err)
+                if detected_issue is not None:
+                    logger.warning(
+                        f"[Изолированный режим] Остановка из-за проблемы сессии ({detected_issue})."
+                    )
+                    stopped = True
+                    break
+
+            has_more = idx < (total_items - 1)
+            if should_stop_fn is not None and should_stop_fn():
+                has_more = False
+            if has_more and pause_max > 0:
+                low_pause = max(0.0, float(pause_min))
+                high_pause = max(low_pause, float(pause_max))
+                if high_pause > 0:
+                    delay = random.uniform(low_pause, high_pause)
+                    if delay > 0:
+                        logger.info(f"[Изолированный режим] Пауза {delay:.1f} сек")
+                        time.sleep(delay)
+
+        if measured_items > 0:
+            final_avg_time = round(total_time / measured_items, 2)
+        else:
+            final_avg_time = 0.0
+
+        return {
+            "total": total_items,
+            "processed": processed,
+            "relisted": len(relisted_items),
+            "rejected": len(rejected_items),
+            "failed": len(failed_items),
+            "avg_time": final_avg_time,
+            "stopped": stopped,
+            "authorized": True,
+            "relisted_items": relisted_items,
+            "rejected_items": rejected_items,
+            "failed_items": failed_items,
+        }
+    finally:
+        if parser is not None:
+            try:
+                parser.close()
+            except Exception:
+                pass
+        if gql_client is not None:
+            try:
+                gql_client.close()
+            except Exception:
+                pass
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        if isolated_cropped_folder and os.path.isdir(isolated_cropped_folder):
+            shutil.rmtree(isolated_cropped_folder, ignore_errors=True)

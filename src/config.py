@@ -46,6 +46,7 @@ GUI_LOG_MAX_LINES = 500
 # =============================================================================
 
 SHAFA_BASE_URL = "https://shafa.ua"
+SHAFA_LOGIN_URL = "https://shafa.ua/uk/login"
 SHAFA_NEW_ITEM_URL = "https://shafa.ua/uk/new"
 SHAFA_MY_CLOTHES_URL = "https://shafa.ua/uk/my/clothes"
 SHAFA_MEMBER_URL_TEMPLATE = "https://shafa.ua/uk/member/{username}"
@@ -248,3 +249,47 @@ API_UPLOAD_TIMEOUT = 45
 IMAGE_DOWNLOAD_WORKERS = 3
 API_PHOTO_UPLOAD_WORKERS = 3
 ENABLE_NEXT_ITEM_PREFETCH = True
+
+
+# =============================================================================
+# ИЗОЛИРОВАННЫЙ АККАУНТ (МАМА)
+# =============================================================================
+
+
+def parse_optional_tg_user_id(raw_value) -> int | None:
+    """Парсит опциональный числовой Telegram User ID (или возвращает None)."""
+    if raw_value is None:
+        return None
+    cleaned = str(raw_value).strip()
+    if not cleaned:
+        return None
+    try:
+        parsed_id = int(cleaned)
+    except ValueError:
+        return None
+    if parsed_id <= 0:
+        return None
+    return parsed_id
+
+
+def resolve_config_path(raw_value, default_path: str) -> str:
+    """Возвращает абсолютный путь из переменной окружения или default_path."""
+    if raw_value is None:
+        return default_path
+    cleaned = str(raw_value).strip()
+    if not cleaned:
+        return default_path
+    if os.path.isabs(cleaned):
+        return cleaned
+    return os.path.join(BASE_DIR, cleaned)
+
+
+MOM_TG_USER_ID = parse_optional_tg_user_id(os.getenv("MOM_TG_USER_ID"))
+MOM_CHROME_PROFILE_DIR = resolve_config_path(
+    os.getenv("MOM_CHROME_PROFILE_DIR"),
+    os.path.join(DATA_DIR, "chrome_profile_mom"),
+)
+MOM_COOKIES_FILE = resolve_config_path(
+    os.getenv("MOM_COOKIES_FILE"),
+    os.path.join(DATA_DIR, "mom_cookies.json"),
+)
